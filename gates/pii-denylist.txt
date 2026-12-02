@@ -1,0 +1,6 @@
+# Project denylist for gates/pii-scan.sh: one literal term per line.
+# Add names, handles, hostnames, and other project-specific personal
+# markers that must never appear in repo text. Lines starting with #
+# are comments. Keep this file free of the very values it would leak:
+# prefer patterns and role names over real identifiers where possible.
+# (Empty by default: the generic shape patterns in pii-scan.sh apply.)

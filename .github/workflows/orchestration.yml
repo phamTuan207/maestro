@@ -1,0 +1,48 @@
+# Orchestration gates: pii-scan, brief_check, kit tests.
+# See docs/ci-cd.md for what each gate prevents and how to run locally.
+name: orchestration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  pii-scan:
+    name: pii-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan repo text for personal information and person-framing
+        run: bash gates/pii-scan.sh
+
+  brief-check:
+    name: brief-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate trace fields on changed contract/board files
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 gates/brief_check.py --changed "origin/${{ github.base_ref }}"
+          else
+            python3 gates/brief_check.py --changed "HEAD~1" || python3 gates/brief_check.py
+          fi
+
+  kit-tests:
+    name: kit-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: query.py sample trace test
+        run: bash tests/test-query.sh
+      - name: setup.sh scaffold test
+        run: bash tests/test-setup.sh
+      - name: dash check on docs
+        run: bash gates/dash-check.sh $(git ls-files '*.md')

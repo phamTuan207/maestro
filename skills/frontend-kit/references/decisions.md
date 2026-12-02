@@ -779,7 +779,7 @@ installed gate tree against the repo gate tree
 (`skills/frontend-kit/scripts/gate/` at base main 907aeaa, verified by
 `git ls-remote` before cloning).
 (1) Linux VM, 2026-11-13. Scratch HOME on the main disk —
-`HOME=/home/hatch/workspace/mie-track/mie-8/scratch/vm/home`
+`HOME=<scratch-home>`
 (`TMPDIR` likewise on the main disk; see Caveat 1 — the brief's
 `/tmp/mie8-*/home` form was NOT used here because /tmp on this VM is a
 512MB tmpfs): `HOME=<scratch> TMPDIR=<scratch-tmp> ./install.sh --no-warm
@@ -964,7 +964,7 @@ copy) and the expected exactly-2-FAILs result, both observed in
 **Caveats, stated openly. (1) /tmp on this VM is a 512MB tmpfs and hit
 100% full during Expert C's run — that verify run is NOT usable as MIE-8
 evidence.** The implementer's own runs used main-disk scratch instead
-(VM HOME and TMPDIR under `~/workspace/mie-track/mie-8/scratch/vm/`).
+(VM HOME and TMPDIR under a scratch directory).
 **MIE-10's scratch HOME must live on the main disk, not /tmp.** (2) The
 D15 §5b/§5c judge-artifact FAILs are OUT OF SCOPE for MIE-8 and are NOT
 chased here; they are an open item for the coordinator. What the
