@@ -17,8 +17,9 @@ Script: `gates/pii-scan.sh` (denylist: `gates/pii-denylist.txt`).
 
 Scans repo text for personal information and person-framing: email
 shapes, IPv4 addresses, personal home paths, credential shapes (GitHub
-tokens, API keys, private-key headers), "the owner wants/needs/ordered"
-style framing, plus any literal terms in the project denylist.
+tokens, API keys, private-key headers), person-framing phrases that
+name an individual as the source of requirements, plus any literal
+terms in the project denylist.
 
 Failure it prevents: personal identifiers and individual-framing text
 landing in a shared repo. Repo text is engineering text (AGENTS.md
