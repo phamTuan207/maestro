@@ -11,6 +11,8 @@ fi
 hits=0
 for f in "${files[@]:-}"; do
   [ -n "$f" ] && [ -f "$f" ] || continue
+  # Vendored third-party text is pinned upstream content, not kit docs.
+  case "$f" in vendor/*) continue ;; esac
   if grep -nP '\x{2014}|\x{2013}' "$f" >/dev/null 2>&1; then
     echo "DASH HIT in $f:"
     grep -nP '\x{2014}|\x{2013}' "$f" | head -n 5
