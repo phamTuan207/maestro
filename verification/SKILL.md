@@ -54,3 +54,11 @@ feature exists" and "the feature was verified".
   that misses a planted fault stops the measurement.
 - A feature with no row in the map is unverified, whatever the test
   suite says.
+- Presence is not proof. A presence check (file exists, heading
+  present, hash matches a manifest) may only pass a presence claim.
+  Every passed claim in a verdict carries executed evidence: the exact
+  command or probe run in this run, its output excerpt or exit code,
+  or a hash of the artifact checked. The grader recomputes at least
+  the headline numbers from the artifacts alone instead of trusting
+  the author's derivation. A "verified" statement with no attached
+  probe output is an automatic bounce.

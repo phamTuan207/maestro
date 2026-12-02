@@ -183,6 +183,27 @@ Rules that hold for every gate:
   deterministic part is checked by script before the grader spends
   judgment on traceability.
 
+## Gate 11: executed-evidence
+
+- Checks: every passed claim in the verdict record carries executed
+  evidence from this run: the exact command or probe run, its output
+  excerpt or exit code, or a hash of the artifact checked. Presence
+  checks (file exists, heading present, hash matches a manifest) may
+  only pass presence claims; they never pass a correctness,
+  consistency, or recomputation claim. Headline numbers in the claim
+  are recomputed by the grader from the artifacts alone.
+- Type: deterministic where checkable (evidence bundle present per
+  passed claim, command plus output or hash fields non-empty), process
+  for whether the probe actually exercises the claim.
+- PASS: each passed claim names its executed probe and result; any
+  presence-only check is recorded as a presence claim, labeled as such.
+- FAIL: a "verified" statement with no attached probe output, a
+  presence check recorded as proof of correctness, or a headline number
+  copied from the author's derivation without recomputation. The
+  verdict is bounced automatically.
+- Runs it: the grader executes the probes; a validator script checks
+  the bundle shape before the verdict is recorded.
+
 ## Verdict recording
 
 The grader records, per gate: gate name, SHIP or BOUNCE (or N/A with
