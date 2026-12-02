@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="280" viewBox="0 0 1200 280" role="img" aria-label="Maestro, multi-agent orchestration kit for coding agents">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1117"/>
+      <stop offset="1" stop-color="#171d26"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="280" rx="18" fill="url(#bg)"/>
+  <rect x="40" y="38" width="6" height="86" rx="3" fill="#e3b341"/>
+  <text x="70" y="98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="58" font-weight="700" fill="#f0f6fc" letter-spacing="6">MAESTRO</text>
+  <text x="72" y="136" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="21" fill="#8b98a5">Multi-agent orchestration kit for coding agents</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" text-anchor="middle">
+    <rect x="40" y="186" width="125" height="54" rx="9" fill="#21262d" stroke="#30363d"/>
+    <text x="102" y="219" fill="#e3b341">INTAKE</text>
+    <rect x="177" y="186" width="125" height="54" rx="9" fill="#21262d" stroke="#30363d"/>
+    <text x="239" y="219" fill="#e3b341">TRIAGE</text>
+    <rect x="314" y="186" width="125" height="54" rx="9" fill="#21262d" stroke="#30363d"/>
+    <text x="376" y="219" fill="#e3b341">CONTRACT</text>
+    <rect x="451" y="186" width="125" height="54" rx="9" fill="#21262d" stroke="#30363d"/>
+    <text x="513" y="219" fill="#e3b341">TESTS FIRST</text>
+    <rect x="588" y="186" width="125" height="54" rx="9" fill="#21262d" stroke="#30363d"/>
+    <text x="650" y="219" fill="#e3b341">IMPLEMENT</text>
+    <rect x="725" y="186" width="125" height="54" rx="9" fill="#21262d" stroke="#30363d"/>
+    <text x="787" y="219" fill="#e3b341">GRADE</text>
+    <rect x="862" y="186" width="125" height="54" rx="9" fill="#21262d" stroke="#30363d"/>
+    <text x="924" y="219" fill="#e3b341">LAND</text>
+    <rect x="999" y="186" width="125" height="54" rx="9" fill="#21262d" stroke="#30363d"/>
+    <text x="1061" y="219" fill="#e3b341">LEARN</text>
+  </g>
+  <g fill="#484f58" font-family="ui-monospace, monospace" font-size="16" text-anchor="middle">
+    <text x="171" y="219">›</text>
+    <text x="308" y="219">›</text>
+    <text x="445" y="219">›</text>
+    <text x="582" y="219">›</text>
+    <text x="719" y="219">›</text>
+    <text x="856" y="219">›</text>
+    <text x="993" y="219">›</text>
+  </g>
+  <text x="1124" y="219" font-family="ui-monospace, monospace" font-size="13" fill="#6e7681">ver3</text>
+</svg>
