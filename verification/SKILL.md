@@ -32,6 +32,28 @@ Report in the evidence-contract template (Claim / Command / Expected /
 Actual / Verdict) with an evidence-state label. End-state-only evidence
 is returned unread.
 
+The ordering is fixed: an independent test author writes failing
+tests from the acceptance criteria before any implementation exists;
+the implementer makes them pass; the worker attaches executed
+evidence at handoff; an independent grader verdicts. The tests are
+sealed from the implementer: the implementer works from the spec and
+criteria only, does not see test content before or during
+implementation, and the tests are revealed at grading.
+
+Before handoff, the worker produces evidence (it never verdicts its
+own work): execute the prescribed verification steps in full (the
+tests-first suite, the contract's named checks, the adversarial cases
+the suite names: evasion fixtures for a checker, recomputation of
+every claimed number for a document, named failure modes for code)
+and attach the executed-evidence bundle (exact commands, outputs,
+exit codes, artifact hashes) to the report. Complete attached
+evidence lets the independent grader confirm at low effort instead of
+hunting basic defects; strong-model grading is reserved for final
+verdicts, and routine confirmation uses the cheapest sufficient
+model. A handoff without the attached executed-evidence bundle is
+returned unread, before any grader effort is spent (Gate 11). The
+worker produces evidence; the grader judges.
+
 ## Cleanup
 
 Stop everything the run started (by recorded pid), remove test data,
@@ -54,6 +76,16 @@ feature exists" and "the feature was verified".
   that misses a planted fault stops the measurement.
 - A feature with no row in the map is unverified, whatever the test
   suite says.
+- Tests first, sealed from the implementer: an independent test
+  author writes failing tests from the acceptance criteria before
+  implementation; the implementer works from the spec only and sees
+  the tests at grading, not before (Gate 10).
+- Worker evidence production comes before the grader: prescribed
+  verification steps executed in full, executed-evidence bundle
+  attached to the report. The worker never verdicts its own work;
+  the grader judges independently and confirms at low effort
+  instead of discovering basics the worker never ran. No attached
+  evidence bundle, no handoff (Gate 11).
 - Presence is not proof. A presence check (file exists, heading
   present, hash matches a manifest) may only pass a presence claim.
   Every passed claim in a verdict carries executed evidence: the exact

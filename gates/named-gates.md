@@ -191,18 +191,42 @@ Rules that hold for every gate:
   checks (file exists, heading present, hash matches a manifest) may
   only pass presence claims; they never pass a correctness,
   consistency, or recomputation claim. Headline numbers in the claim
-  are recomputed by the grader from the artifacts alone.
+  are recomputed by the grader from the artifacts alone. The grader
+  receives the worker's executed-evidence bundle with the handoff:
+  the prescribed verification steps executed in full (the tests-first
+  suite and the adversarial cases it names: evasion fixtures for a
+  checker, recomputation of every claimed number for a document,
+  named failure modes for code), with exact commands and outputs
+  attached. The worker produces evidence and never verdicts its own
+  work; grading stays independent. The ordering behind the bundle:
+  an independent test author writes failing tests from the acceptance
+  criteria before implementation (Gate 10), the tests are sealed from
+  the implementer (spec and criteria only, revealed at grading), the
+  implementer makes them pass, the worker attaches executed evidence,
+  the grader verdicts. Complete attached evidence lets the grader
+  confirm at low effort (re-runs a sample, tries its own probes)
+  instead of hunting basic defects; strong-model grading is reserved
+  for final verdicts, and routine confirmation uses the cheapest
+  sufficient model.
 - Type: deterministic where checkable (evidence bundle present per
-  passed claim, command plus output or hash fields non-empty), process
-  for whether the probe actually exercises the claim.
+  passed claim, command plus output or hash fields non-empty,
+  executed-evidence bundle present in the handoff), process for
+  whether the probe actually exercises the claim.
 - PASS: each passed claim names its executed probe and result; any
-  presence-only check is recorded as a presence claim, labeled as such.
+  presence-only check is recorded as a presence claim, labeled as
+  such; the handoff carries the worker's executed-evidence bundle.
 - FAIL: a "verified" statement with no attached probe output, a
   presence check recorded as proof of correctness, or a headline number
   copied from the author's derivation without recomputation. The
-  verdict is bounced automatically.
-- Runs it: the grader executes the probes; a validator script checks
-  the bundle shape before the verdict is recorded.
+  verdict is bounced automatically. A handoff with no attached
+  executed-evidence bundle is bounced without grader effort: the
+  coordinator returns it unread and no grader is dispatched. A worker
+  verdict on its own work offered as a grade also fails: the worker
+  produces evidence, the grader judges.
+- Runs it: the worker executes the prescribed verification steps
+  before handoff; the grader executes confirmation probes and spot
+  checks; a validator script checks the bundle shape before the
+  verdict is recorded.
 
 ## Verdict recording
 
