@@ -9,10 +9,11 @@ repos:
         language: system
         pass_filenames: false
       - id: dash-check
-        name: dash-check (no em/en dash in docs)
+        name: dash-check (no em/en dash in kit docs)
         entry: bash gates/dash-check.sh
         language: system
         types: [markdown]
+        files: ^(AGENTS\.md|WORKFLOW\.md|BOARD\.md|README\.md|roles/|contracts/|gates/|docs/|logging/|metrics/|breakthroughs/|verification/)
       - id: brief-check
         name: brief-check (trace fields on contracts/board)
         entry: python3 gates/brief_check.py

@@ -44,5 +44,5 @@ jobs:
         run: bash tests/test-query.sh
       - name: setup.sh scaffold test
         run: bash tests/test-setup.sh
-      - name: dash check on docs
-        run: bash gates/dash-check.sh $(git ls-files '*.md')
+      - name: dash check on kit docs (bundled ver2 skills/vendor excluded)
+        run: bash gates/dash-check.sh $(git ls-files AGENTS.md WORKFLOW.md BOARD.md README.md roles contracts gates docs logging metrics breakthroughs verification)
