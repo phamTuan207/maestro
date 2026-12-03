@@ -7,15 +7,19 @@ ignored here. Only receipts passed in by the caller count as evidence.
 
 Receipt trust rule: a capability is verified for an agent iff the
 newest receipt matching (agent_id, name, scope) has result true, a
-matching value, epoch equal to policy current_epoch, a model_ref equal
-to the card model_ref, non-empty verifier_id and probe_id, and a
-timestamp that is valid at the given time (verified_at <= now + 60s
-skew and now < verified_at + 24h). A newer false receipt revokes the
-capability until a newer true receipt re-verifies it. The newest
-receipt is selected before validation, so a malformed newest receipt
-never falls back to an older one, and a false receipt with an
-unparseable timestamp still blocks. No receipt means unknown.
-Timestamps must be timezone-aware; naive timestamps are invalid.
+matching value, epoch equal to policy current_epoch, non-empty
+verifier_id and probe_id, and a timestamp that is valid at the given
+time (verified_at <= now + 60s skew and now < verified_at + 24h).
+The model binding applies only when the receipt carries a model_ref:
+a present model_ref must equal the card model_ref, an absent one
+binds nothing. Any newest receipt whose result is not bool True
+blocks the capability (it reads as a revocation) until a newer true
+receipt re-verifies it, whatever encoding the producer used. The
+newest receipt is selected before validation, so a malformed newest
+receipt never falls back to an older one, and a blocking receipt
+with an unparseable timestamp still blocks. No receipt means
+unknown. Timestamps must be timezone-aware; naive timestamps are
+invalid.
 
 would_reserve is a simulation with a ledger version compare-and-swap.
 It is not atomic across coordinators and is not enforcement.
@@ -28,10 +32,12 @@ import base64
 import binascii
 import copy
 import hashlib
+import json
 import math
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 
 try:
     import yaml
@@ -319,6 +325,16 @@ def parse_receipts(text):
 
 def effort_points(difficulty, minutes):
     """Effort points for a task: difficulty * ceil(minutes / 15)."""
+    if _is_int(minutes):
+        # Exact integer ceiling division: minutes / 15 raises
+        # OverflowError for an int beyond float range.
+        blocks = -(-minutes // 15)
+        if _is_int(difficulty):
+            return difficulty * blocks
+        # A float difficulty times a huge block count overflows the
+        # same way; multiply exactly and truncate, as the float
+        # path's int() does.
+        return int(Fraction(difficulty) * blocks)
     return int(difficulty * math.ceil(minutes / 15))
 
 
@@ -537,35 +553,20 @@ def validate_contract(contract, now):
     return errors
 
 
-def _result_is_false(result):
-    """True when a receipt result encodes false, bool or not.
-
-    YAML and JSON producers also emit 0 or "false"; selection treats
-    those as revocations, never skips them. True still requires the
-    bool singleton, so a loosely encoded true gains nothing.
-    """
-    if result is False:
-        return True
-    if isinstance(result, bool):
-        return False
-    if isinstance(result, (int, float)):
-        return result == 0
-    if isinstance(result, str):
-        return result.strip().lower() == "false"
-    return False
-
-
 def _newest_receipt(receipts, agent_id, name, canonical_scope):
     """Return (receipt, verified_at, block_status) for the newest receipt.
 
-    Selection runs over receipts matching (agent_id, name, scope) with a
-    true result or a false-encoded result and a parseable timestamp,
-    before any other validation, so a malformed newest receipt is never
-    skipped in favor of an older one. block_status is "false" when a
-    matching false receipt has an unparseable timestamp (a revocation
-    that cannot be ordered still blocks), "missing" when same-timestamp
-    true receipts disagree on value, else None. The caller validates
-    the returned receipt fully.
+    Selection runs over every receipt matching (agent_id, name, scope),
+    whatever its result encoding, before any other validation, so a
+    malformed newest receipt is never skipped in favor of an older
+    one: verification requires the bool singleton True, and any other
+    result on the newest receipt blocks (the caller returns "false").
+    block_status is "false" when a matching receipt whose result is
+    not True has an unparseable timestamp (a revocation that cannot
+    be ordered still blocks), "missing" when same-timestamp true
+    receipts disagree on value, else None. At an exact timestamp tie
+    a not-True result wins over a True one, regardless of list order.
+    The caller validates the returned receipt fully.
     """
     best = None
     best_at = None
@@ -581,16 +582,9 @@ def _newest_receipt(receipts, agent_id, name, canonical_scope):
         if _canonical_scope(receipt.get("scope")) != canonical_scope:
             continue
         result = receipt.get("result")
-        if result is not True and not _result_is_false(result):
-            continue
-        is_false = _result_is_false(result)
-        if is_false and result is not False:
-            # Normalize 0 / "false" encodings so the caller validates
-            # the receipt as the revocation it is.
-            receipt = dict(receipt, result=False)
         verified_at = _parse_ts(receipt.get("verified_at"))
         if verified_at is None:
-            if is_false:
+            if result is not True:
                 block_status = "false"
             continue
         if best_at is None or verified_at > best_at:
@@ -598,8 +592,9 @@ def _newest_receipt(receipts, agent_id, name, canonical_scope):
             best_at = verified_at
             ambiguous = False
         elif verified_at == best_at:
-            # Same-timestamp tie: false wins ties (safer).
-            if is_false and best.get("result") is True:
+            # Same-timestamp tie: a not-True result wins (safer), in
+            # either list order.
+            if result is not True and best.get("result") is True:
                 best = receipt
                 best_at = verified_at
                 ambiguous = False
@@ -631,19 +626,28 @@ def _check_requirement(req, agent_id, receipts, policy, registry, moment,
         return block_status
     if receipt is None:
         return "missing"
+    # Any newest receipt whose result is not bool True blocks, in
+    # whatever encoding the producer used; loosely encoded truth
+    # gains nothing. A future-dated blocking receipt is not
+    # trustworthy evidence, though: beyond the clock skew it reads
+    # as malformed ("missing"), never as a revocation.
+    if receipt.get("result") is not True:
+        if verified_at > moment + SKEW:
+            return "missing"
+        return "false"
     # Validate the newest receipt fully. A malformed newest receipt
-    # never falls back to an older one, and evidence is bound to the
-    # card model config: receipt model_ref must equal the card one.
+    # never falls back to an older one. The model binding applies
+    # only when the receipt carries a model_ref: a present one must
+    # equal the card model_ref, an absent one binds nothing.
     verifier_id = receipt.get("verifier_id")
     probe_id = receipt.get("probe_id")
     if not isinstance(verifier_id, str) or not verifier_id.strip() or (
             not isinstance(probe_id, str) or not probe_id.strip()):
-        return "false" if receipt.get("result") is False else "missing"
-    if card_model_ref is None or (
-            receipt.get("model_ref") != card_model_ref):
-        return "false" if receipt.get("result") is False else "missing"
-    if receipt.get("result") is False:
-        return "false"
+        return "missing"
+    receipt_model_ref = receipt.get("model_ref")
+    if receipt_model_ref is not None and (
+            receipt_model_ref != card_model_ref):
+        return "missing"
     current_epoch = (policy or {}).get("current_epoch") if isinstance(
         policy, dict) else None
     if current_epoch is None:
@@ -665,18 +669,41 @@ def _check_requirement(req, agent_id, receipts, policy, registry, moment,
     return "verified"
 
 
+def _normalize_id(value):
+    """Normalize an identifier for comparison: canonical NFC form,
+    format characters dropped (Unicode category Cf, e.g. zero-width
+    spaces), surrounding whitespace stripped, so a padded,
+    invisible-character, or canonically-equivalent variant of an id
+    cannot evade an exclusion or an allowlist."""
+    if not isinstance(value, str):
+        return value
+    # Format characters drop out FIRST: a Cf char sitting between a
+    # base letter and its combining mark is a composition barrier,
+    # so normalizing first would leave the pair decomposed and the
+    # id changed by the drop that follows.
+    unformatted = "".join(
+        char for char in value if unicodedata.category(char) != "Cf")
+    return unicodedata.normalize("NFC", unformatted).strip()
+
+
 def _family_excluded(family, exclude_families):
     """True when a card family matches the contract exclusion list.
 
     Cards normally carry one family name; a card carrying a list of
-    names is excluded when any of its names is excluded.
+    names is excluded when any of its names is excluded. A family
+    that is not a string, or a collection holding a non-string
+    element, is a malformed family claim: it counts as excluded
+    whenever the contract excludes anything at all, and is inert
+    when the exclusion list is empty.
     """
     if isinstance(family, str):
-        return family in exclude_families
+        return _normalize_id(family) in exclude_families
     if isinstance(family, (list, tuple, set, frozenset)):
-        return any(isinstance(item, str) and item in exclude_families
+        if any(not isinstance(item, str) for item in family):
+            return bool(exclude_families)
+        return any(_normalize_id(item) in exclude_families
                    for item in family)
-    return False
+    return family is not None and bool(exclude_families)
 
 
 def _ledger_state(ledger, agent_id, moment):
@@ -687,34 +714,60 @@ def _ledger_state(ledger, agent_id, moment):
     entry = agents.get(agent_id)
     if not isinstance(entry, dict):
         entry = {}
-    spent = 0
+    # Int and float points accumulate in separate lanes so a huge
+    # int summed with a float cannot raise OverflowError mid-loop;
+    # the lanes merge once, at the end.
+    spent_int = 0
+    spent_float = 0.0
+    skipped = 0
     window_start = moment - TTL
     spent_items = entry.get("spent")
     if not isinstance(spent_items, list):
         spent_items = []
     for item in spent_items:
         if not isinstance(item, dict):
+            skipped += 1
             continue
         points = item.get("points")
         stamp = _parse_ts(item.get("ts"))
         if not _is_number(points) or points < 0 or stamp is None:
+            # Malformed entries never count toward load, but the
+            # skip is surfaced on the decision, not silent.
+            skipped += 1
             continue
         if window_start < stamp <= moment + SKEW:
-            spent += points
-    reserved = 0
+            if _is_int(points):
+                spent_int += points
+            else:
+                spent_float += points
+    reserved_int = 0
+    reserved_float = 0.0
     reserved_items = entry.get("reserved")
     if not isinstance(reserved_items, list):
         reserved_items = []
     for item in reserved_items:
         if not isinstance(item, dict):
+            skipped += 1
             continue
         points = item.get("points", item.get("effort_points"))
         if not _is_number(points) or points < 0:
+            skipped += 1
             continue
         lease = _parse_ts(item.get("lease_expires_at"))
         if lease is not None and lease <= moment:
             continue
-        reserved += points
+        if _is_int(points):
+            reserved_int += points
+        else:
+            reserved_float += points
+    try:
+        spent = spent_int + spent_float
+    except OverflowError:
+        spent = float("inf")
+    try:
+        reserved = reserved_int + reserved_float
+    except OverflowError:
+        reserved = float("inf")
     inflight = entry.get("inflight", 0)
     if isinstance(inflight, float) and inflight.is_integer():
         inflight = int(inflight)
@@ -724,7 +777,92 @@ def _ledger_state(ledger, agent_id, moment):
         raise ValueError("invalid_ledger: inflight must be an int >= 0")
     last_stamp = _parse_ts(entry.get("last_assigned"))
     last_key = last_stamp.timestamp() if last_stamp else float("-inf")
-    return spent, reserved, inflight, last_key, entry.get("last_assigned")
+    return (spent, reserved, inflight, last_key,
+            entry.get("last_assigned"), skipped)
+
+
+def _over_budget_exact(max_tokens, price, max_cost, reserve_fraction):
+    """Exact budget comparison for inputs that overflow float.
+
+    Compares max_tokens * price * 1.2 against
+    max_cost * (1 - reserve_fraction) with Fraction arithmetic, so a
+    huge-int cap is a real (enormous) cap rather than infinity, a
+    huge-int estimate is really over a finite cap, and a zero price
+    is exactly zero however large the token count. Returns
+    (over_budget, estimate_as_float), the estimate being inf only
+    when it genuinely exceeds float range.
+    """
+    estimate = (Fraction(max_tokens) * Fraction(price)
+                * Fraction(6, 5))
+    threshold = Fraction(max_cost) * (1 - Fraction(reserve_fraction))
+    return estimate > threshold, _exact_estimate(max_tokens, price)
+
+
+def _exact_estimate(max_tokens, price):
+    """The budget estimate computed exactly, as a float: inf only
+    when the true value itself exceeds float range, so a zero price
+    reports 0.0 however large the token count."""
+    exact = (Fraction(max_tokens) * Fraction(price) * Fraction(6, 5))
+    try:
+        return float(exact)
+    except OverflowError:
+        return float("inf")
+
+
+def _inflight_count(entry):
+    """The entry's inflight count under the ledger state's rule:
+    an integral float coerces to int; anything else that is not an
+    int >= 0 raises ValueError instead of reading as spare capacity.
+    """
+    inflight = entry.get("inflight", 0)
+    if isinstance(inflight, float) and inflight.is_integer():
+        inflight = int(inflight)
+    if not _is_int(inflight) or inflight < 0:
+        raise ValueError("invalid_ledger: inflight must be an int >= 0")
+    return inflight
+
+
+def _identity_int(value):
+    """Canonical int for an identity component, or the value itself
+    when it has no int reading. Loose producers emit 1, "1", 1.0 and
+    true for the same revision or attempt; those are one component,
+    not four, or the tombstone is defeated by type juggling."""
+    if _is_int(value):
+        return value
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        try:
+            number = float(text)
+        except ValueError:
+            return value
+        return int(number) if number.is_integer() else value
+    return value
+
+
+def _reservation_identity(task_id, revision, attempt, agent_id):
+    """Route-free identity of a reservation: the work itself, not
+    the route it was reserved under. JSON-encoded so caller text
+    containing separators cannot collide two identities, with the
+    numeric components canonicalized so a type-juggled re-issue of
+    the same work still matches. A null attempt is the loose
+    serialization of an absent one and reads as attempt 1, the
+    system default. Returns None when a component cannot be
+    encoded at all; such an identity matches nothing."""
+    if attempt is None:
+        attempt = 1
+    try:
+        return json.dumps([task_id, _identity_int(revision),
+                           _identity_int(attempt), agent_id])
+    except (TypeError, ValueError):
+        return None
 
 
 def eligible(contract, cards, receipts, policy, ledger, now):
@@ -852,7 +990,8 @@ def eligible(contract, cards, receipts, policy, ledger, now):
     allowed_recipients = recipients_map.get(data_class)
     if not isinstance(allowed_recipients, (list, tuple, set)):
         allowed_recipients = []
-    allowed_recipients = list(allowed_recipients)
+    allowed_recipients = [_normalize_id(item)
+                          for item in allowed_recipients]
     inline_too_large = False
     meta = contract.get("inputs_meta")
     max_encoded = policy.get("max_inline_encoded_bytes")
@@ -878,9 +1017,12 @@ def eligible(contract, cards, receipts, policy, ledger, now):
     exclude_ids = contract.get("exclude_agent_ids")
     if not isinstance(exclude_ids, list):
         exclude_ids = []
+    exclude_ids = [_normalize_id(item) for item in exclude_ids]
     exclude_families = contract.get("exclude_families")
     if not isinstance(exclude_families, list):
         exclude_families = []
+    exclude_families = [_normalize_id(item)
+                        for item in exclude_families]
     decisions = []
     sort_keys = {}
     seen_agent_ids = set()
@@ -892,11 +1034,20 @@ def eligible(contract, cards, receipts, policy, ledger, now):
         if not isinstance(agent_id, str):
             card_errors.append("parse_error: agent_id must be a string")
             continue
+        # One canonical id per agent: a padded or format-character
+        # variant is the same agent, never a second one and never an
+        # evasion of the exclusion lists.
+        agent_id = _normalize_id(agent_id)
+        if not agent_id:
+            card_errors.append("missing_agent_id: card skipped")
+            continue
         if agent_id in seen_agent_ids:
             card_errors.append("duplicate_agent_id: %s" % agent_id)
             continue
         seen_agent_ids.add(agent_id)
         family = card.get("family")
+        if isinstance(family, str):
+            family = _normalize_id(family)
         model_ref = card.get("model_ref")
         reasons = []
         hard_fail = False
@@ -997,34 +1148,60 @@ def eligible(contract, cards, receipts, policy, ledger, now):
         price = prices.get(model_ref) if isinstance(model_ref, str) else None
         estimated_cost = None
         if max_tokens is not None:
-            try:
-                if _is_number(price) and price >= 0:
+            if _is_number(price) and price >= 0:
+                try:
                     estimated_cost = max_tokens * price * 1.2
                     if max_cost is not None and estimated_cost > (
                             max_cost * (1 - reserve_fraction)):
                         hard_fail = True
                         reasons.append("over_budget")
-                elif max_cost is not None:
-                    hard_fail = True
-                    reasons.append("budget_unknown")
-            except OverflowError:
-                # Huge int inputs overflow float conversion, in the
-                # price check or the estimate; the estimate is
-                # unbounded, which is over any cap.
-                estimated_cost = float("inf")
-                if max_cost is not None:
-                    hard_fail = True
-                    reasons.append("over_budget")
+                except OverflowError:
+                    # Huge int inputs overflow float conversion, on
+                    # the estimate side or the cap side; the two mean
+                    # opposite things, so decide exactly. A cap too
+                    # large to convert is an enormous cap, not an
+                    # infinite estimate.
+                    if max_cost is not None:
+                        over, exact_estimate = _over_budget_exact(
+                            max_tokens, price, max_cost,
+                            reserve_fraction)
+                        if estimated_cost is None:
+                            estimated_cost = exact_estimate
+                        if over:
+                            hard_fail = True
+                            reasons.append("over_budget")
+                    elif estimated_cost is None:
+                        # Uncapped is no excuse for an infinite
+                        # report: the exact estimate decides what
+                        # the decision carries.
+                        estimated_cost = _exact_estimate(max_tokens,
+                                                         price)
+            elif max_cost is not None:
+                hard_fail = True
+                reasons.append("budget_unknown")
         try:
-            spent, reserved, inflight, last_key, last_raw = _ledger_state(
-                ledger, agent_id, moment)
-            load_ratio = (spent + reserved + task_points) / cap_points
+            (spent, reserved, inflight, last_key, last_raw,
+             ledger_skipped) = _ledger_state(ledger, agent_id, moment)
         except Exception:
             spent, reserved, inflight = 0, 0, 0
             last_key, last_raw = float("-inf"), None
+            # The ledger failed to parse: the skipped count is
+            # unknown, and reporting 0 would recreate the silent
+            # skip this field exists to end.
+            ledger_skipped = None
             load_ratio = float("inf")
             hard_fail = True
             reasons.append("parse_error")
+        else:
+            try:
+                load_ratio = (spent + reserved + task_points) / cap_points
+            except OverflowError:
+                # The ledger parsed fine; only the ratio overflows
+                # (a huge exact sum). That is an unbounded load, not
+                # a parse error, and the parsed state stands.
+                load_ratio = float("inf")
+            if ledger_skipped:
+                reasons.append("ledger_entries_skipped")
         if task_points > cap_points:
             hard_fail = True
             reasons.append("effort_exceeds_capacity")
@@ -1052,6 +1229,7 @@ def eligible(contract, cards, receipts, policy, ledger, now):
             "revision": revision,
             "estimated_cost": estimated_cost,
             "last_assigned": last_raw,
+            "ledger_skipped_entries": ledger_skipped,
         }
         decisions.append(decision)
         cost_key = estimated_cost if _is_number(estimated_cost) else (
@@ -1089,6 +1267,14 @@ def would_reserve(decision, ledger, expected_version, now):
     would_reserve trusts the decision as-is. The caller must re-run
     eligible() immediately before reserving. would_reserve does not
     re-validate TTL, epoch, or capacity itself.
+
+    Reservations are tombstoned by identity (task_id, revision,
+    attempt, agent_id), not by the route-included idempotency key:
+    the same work settled or live-reserved under one route cannot be
+    reserved again under another. The attempt component is
+    caller-supplied (eligible() decisions do not carry one; it
+    defaults to 1), so the tombstone binds exactly the attempt the
+    caller names.
     """
     moment = _require_now(now)
     if isinstance(decision, dict) and "decisions" in decision:
@@ -1146,6 +1332,12 @@ def would_reserve(decision, ledger, expected_version, now):
     if not isinstance(entry.get("reserved"), list):
         entry["reserved"] = []
     attempt = decision.get("attempt", 1)
+    if not _is_int(revision) or not _is_int(attempt):
+        # The identity tombstone is type-canonical; a decision whose
+        # revision or attempt is not an int could mint a second
+        # identity for the same work by type juggling alone.
+        raise ValueError(
+            "invalid_decision: revision and attempt must be ints")
     idempotency_key = decision.get("idempotency_key") or (
         "%s:%s:%s:%s:%s" % (task_id, revision, attempt, agent_id, route_id))
     for existing in entry["reserved"]:
@@ -1159,6 +1351,30 @@ def would_reserve(decision, ledger, expected_version, now):
             if settled_key == idempotency_key:
                 raise ValueError(
                     "duplicate_reservation: %s" % idempotency_key)
+    # The tombstone binds the work, not the route: the same
+    # (task_id, revision, attempt, agent_id) settled under one route
+    # must not reserve again under another, and a live reservation
+    # of the same work under any route blocks a second one.
+    identity = _reservation_identity(task_id, revision, attempt,
+                                     agent_id)
+    if identity is None:
+        raise ValueError(
+            "invalid_decision: task_id cannot form an identity")
+    settled_identities = entry.get("settled_identities")
+    if isinstance(settled_identities, list) and (
+            identity in settled_identities):
+        raise ValueError("duplicate_reservation: %s" % identity)
+    for existing in entry["reserved"]:
+        if not isinstance(existing, dict):
+            continue
+        lease = _parse_ts(existing.get("lease_expires_at"))
+        if lease is not None and lease <= moment:
+            continue  # an expired lease no longer holds the work
+        other = _reservation_identity(
+            existing.get("task_id"), existing.get("revision"),
+            existing.get("attempt", 1), agent_id)
+        if other == identity:
+            raise ValueError("duplicate_reservation: %s" % identity)
     record = {
         "points": points,
         "effort_points": points,
@@ -1172,8 +1388,7 @@ def would_reserve(decision, ledger, expected_version, now):
         "lease_expires_at": _format_ts(moment + LEASE),
     }
     entry["reserved"].append(record)
-    inflight = entry.get("inflight", 0)
-    entry["inflight"] = (inflight if _is_int(inflight) else 0) + 1
+    entry["inflight"] = _inflight_count(entry) + 1
     entry["last_assigned"] = _format_ts(moment)
     return new_ledger
 
@@ -1201,7 +1416,7 @@ def settle(ledger, reservation_key, actual_points, now):
     agents = new_ledger.get("agents")
     if not isinstance(agents, dict):
         agents = {}
-    for entry in agents.values():
+    for agent_key, entry in agents.items():
         if not isinstance(entry, dict):
             continue
         reserved = entry.get("reserved")
@@ -1219,15 +1434,36 @@ def settle(ledger, reservation_key, actual_points, now):
                     entry["settled_keys"] = settled_keys
                 if key not in settled_keys:
                     settled_keys.append(key)
+                # Tombstone the route-free identity too, keyed by
+                # the entry the record was found under (the record's
+                # own agent_id field is a claim; the entry key is
+                # where the reservation actually lived). A record
+                # missing attempt tombstones attempt 1, the same
+                # default the live check applies, so settling never
+                # weakens a block that held while the record was
+                # live. Records missing task or revision cannot form
+                # an identity; the key tombstone above still covers
+                # their replay.
+                if record.get("task_id") is not None and (
+                        record.get("revision") is not None):
+                    identity = _reservation_identity(
+                        record.get("task_id"), record.get("revision"),
+                        record.get("attempt", 1), agent_key)
+                    identities = entry.get("settled_identities")
+                    if not isinstance(identities, list):
+                        identities = []
+                        entry["settled_identities"] = identities
+                    if identity is not None and (
+                            identity not in identities):
+                        identities.append(identity)
                 if not isinstance(entry.get("spent"), list):
                     entry["spent"] = []
                 entry["spent"].append({
                     "points": actual_points,
                     "ts": _format_ts(moment),
                 })
-                inflight = entry.get("inflight", 0)
                 entry["inflight"] = max(
-                    0, (inflight if _is_int(inflight) else 0) - 1)
+                    0, _inflight_count(entry) - 1)
                 version = new_ledger.get("version", 0)
                 new_ledger["version"] = (
                     version + 1 if _is_int(version) else 1)

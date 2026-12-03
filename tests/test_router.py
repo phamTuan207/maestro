@@ -496,6 +496,54 @@ class TestGroup10EffortAndLoad(RouterTestBase):
         result = run_eligible(cards=cards, receipts=receipts)
         self.assertEqual(result.get("chosen_agent_id"), "agent-a")
 
+    def test_10_effort_points_huge_minutes_exact(self):
+        # Integer minutes are exact at any size: no float conversion
+        # is involved, so nothing overflows.
+        points = R.effort_points(3, 10 ** 400)
+        self.assertIsInstance(points, int)
+        self.assertEqual(points, 3 * ((10 ** 400 + 14) // 15))
+
+    def test_10_effort_points_float_minutes_unchanged(self):
+        self.assertEqual(R.effort_points(1, 16.5), 2)
+
+    def test_10_effort_points_float_difficulty_huge_minutes(self):
+        # Direct callers: a float difficulty times a huge int
+        # minute count must not raise OverflowError.
+        from fractions import Fraction
+        expected = int(Fraction(2.5) * ((10 ** 400 + 14) // 15))
+        self.assertEqual(R.effort_points(2.5, 10 ** 400), expected)
+
+    def test_10_huge_estimated_minutes_decisions(self):
+        # A huge estimate still produces decisions: the effort is
+        # over capacity, not a contract error.
+        contract = make_contract(estimated_minutes=10 ** 400)
+        result = run_eligible(contract=contract)
+        self.assertFalse(result.get("errors"))
+        d = decision_for(result, "agent-a")
+        self.assertIsNotNone(d)
+        self.assertFalse(d["eligible"])
+        self.assertIn("effort_exceeds_capacity", reason_codes(d))
+        self.assertIn("over_cap", reason_codes(d))
+        self.assertIsNone(result.get("chosen_agent_id"))
+
+    def test_10_mixed_points_accumulation_no_parse_error(self):
+        # A float point and a huge int point in one ledger: the sum
+        # is an unbounded load (over cap), not a parse error, and
+        # the parsed ledger state is not thrown away.
+        ledger = {"version": 1, "agents": {"agent-a": {
+            "spent": [{"points": 1.5,
+                       "ts": ts(NOW - timedelta(hours=1))},
+                      {"points": 10 ** 400,
+                       "ts": ts(NOW - timedelta(hours=1))}],
+            "reserved": [], "inflight": 0, "last_assigned": None}}}
+        result = run_eligible(ledger=ledger)
+        d = decision_for(result, "agent-a")
+        self.assertIsNotNone(d)
+        self.assertNotIn("parse_error", reason_codes(d))
+        self.assertEqual(d["load_ratio"], float("inf"))
+        self.assertIn("over_cap", reason_codes(d))
+        self.assertFalse(d["eligible"])
+
 
 class TestGroup11QualityTiers(RouterTestBase):
     """Group 11: tier bars by phase and fallback group."""
@@ -568,6 +616,140 @@ class TestGroup12Exclusions(RouterTestBase):
                               receipts=receipts)
         self.assertFalse(decision_for(result, "agent-a")["eligible"])
 
+    def test_12_padded_agent_id_excluded(self):
+        # A padded card id is the same agent, not an evasion: it is
+        # normalized before the exclusion check and the decision
+        # carries the canonical id.
+        contract = make_contract(exclude_agent_ids=["agent-a"])
+        result = run_eligible(contract=contract,
+                              cards=[make_card(" agent-a ")])
+        d = decision_for(result, "agent-a")
+        self.assertIsNotNone(d)
+        self.assertFalse(d["eligible"])
+        self.assertIn("excluded", reason_codes(d))
+
+    def test_12_padded_exclude_entry_still_excludes(self):
+        contract = make_contract(exclude_agent_ids=[" agent-a "])
+        result = run_eligible(contract=contract)
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("excluded", reason_codes(d))
+
+    def test_12_padded_family_excluded(self):
+        contract = make_contract(exclude_families=["fam-a"])
+        result = run_eligible(
+            contract=contract, cards=[make_card(family=" fam-a ")])
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("excluded", reason_codes(d))
+
+    def test_12_zero_width_family_excluded(self):
+        # A zero-width space is a format character, not a different
+        # family name.
+        contract = make_contract(exclude_families=["fam-a"])
+        result = run_eligible(
+            contract=contract, cards=[make_card(family="fam-a​")])
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("excluded", reason_codes(d))
+
+    def test_12_nfc_decomposed_agent_id_excluded(self):
+        # Canonically equivalent ids are the same id: a decomposed
+        # e-acute (e + combining acute) must not evade the composed
+        # exclusion entry.
+        composed = "agent-\u00e9"
+        decomposed = "agent-e\u0301"
+        contract = make_contract(exclude_agent_ids=[composed])
+        cards = [make_card(decomposed)]
+        receipts = [make_receipt(composed)]
+        result = run_eligible(contract=contract, cards=cards,
+                              receipts=receipts)
+        d = decision_for(result, composed)
+        self.assertIsNotNone(d)
+        self.assertFalse(d["eligible"])
+        self.assertIn("excluded", reason_codes(d))
+
+    def test_12_nfc_decomposed_family_excluded(self):
+        contract = make_contract(exclude_families=["fam-\u00e9"])
+        result = run_eligible(
+            contract=contract, cards=[make_card(family="fam-e\u0301")])
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("excluded", reason_codes(d))
+
+    def test_12_nfc_cf_interleaved_agent_id_excluded(self):
+        # A zero-width space between the base letter and its
+        # combining mark is a composition barrier: normalization
+        # must drop format characters before composing, or the id
+        # stays decomposed and evades the composed exclusion entry.
+        sneaky = "agent-e\u200b\u0301"
+        composed = "agent-\u00e9"
+        contract = make_contract(exclude_agent_ids=[composed])
+        result = run_eligible(contract=contract,
+                              cards=[make_card(sneaky)],
+                              receipts=[make_receipt(composed)])
+        d = decision_for(result, composed)
+        self.assertIsNotNone(d)
+        self.assertFalse(d["eligible"])
+        self.assertIn("excluded", reason_codes(d))
+
+    def test_12_nfc_cf_interleaved_family_list_excluded(self):
+        contract = make_contract(exclude_families=["fam-\u00e9"])
+        result = run_eligible(
+            contract=contract,
+            cards=[make_card(family=["fam-e\u200b\u0301"])])
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("excluded", reason_codes(d))
+
+    def test_12_nonstring_family_excluded(self):
+        contract = make_contract(exclude_families=["fam-a"])
+        for family in ({"name": "fam-a"}, b"fam-a", 7, [["fam-a"]],
+                       ["fam-a", 7]):
+            with self.subTest(family=repr(family)):
+                result = run_eligible(
+                    contract=contract, cards=[make_card(family=family)])
+                d = decision_for(result, "agent-a")
+                self.assertFalse(d["eligible"])
+                self.assertIn("excluded", reason_codes(d))
+
+    def test_12_nonstring_family_inert_without_exclusions(self):
+        # A malformed family claim only counts as excluded when the
+        # contract excludes something; it must not lock the agent
+        # out of every contract in the fleet.
+        result = run_eligible(cards=[make_card(family={"name": "x"})])
+        self.assertTrue(decision_for(result, "agent-a")["eligible"])
+
+    def test_12_family_none_and_empty_not_excluded(self):
+        contract = make_contract(exclude_families=["fam-a"])
+        for family in (None, []):
+            with self.subTest(family=repr(family)):
+                result = run_eligible(
+                    contract=contract, cards=[make_card(family=family)])
+                d = decision_for(result, "agent-a")
+                self.assertNotIn("excluded", reason_codes(d))
+
+    def test_12_padded_duplicate_agent_id(self):
+        cards = [make_card("agent-a"), make_card(" agent-a ")]
+        result = run_eligible(cards=cards)
+        self.assertTrue(any("duplicate_agent_id" in str(e)
+                            for e in result.get("errors") or []))
+        self.assertEqual(len(result.get("decisions") or []), 1)
+
+    def test_12_whitespace_only_agent_id_missing(self):
+        result = run_eligible(cards=[make_card("   ")])
+        self.assertEqual(result.get("decisions") or [], [])
+        self.assertTrue(any("missing_agent_id" in str(e)
+                            for e in result.get("errors") or []))
+
+    def test_12_padded_receipt_does_not_match(self):
+        # Receipts are matched exactly: normalization applies to
+        # cards and contract lists, not to evidence.
+        result = run_eligible(receipts=[make_receipt(" agent-a ")])
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("needs_verification", reason_codes(d))
+
 
 class TestGroup13Budget(RouterTestBase):
     """Group 13: budget filter."""
@@ -624,6 +806,74 @@ class TestGroup13Budget(RouterTestBase):
         self.assertIsNotNone(d)
         self.assertTrue(d["eligible"])
         self.assertNotIn("over_budget", reason_codes(d))
+
+    def test_13_huge_max_cost_cap_eligible(self):
+        # A cap too large to convert to float is an enormous cap,
+        # not a denial: the ordinary estimate stands against it.
+        # Default price 0.002: 1000 * 0.002 * 1.2 = 2.4.
+        contract = make_contract(
+            budget={"max_tokens": 1000, "max_cost_usd": 10 ** 400})
+        result = run_eligible(contract=contract)
+        self.assertFalse(result.get("errors"))
+        d = decision_for(result, "agent-a")
+        self.assertIsNotNone(d)
+        self.assertTrue(d["eligible"])
+        self.assertNotIn("over_budget", reason_codes(d))
+        self.assertEqual(d["estimated_cost"], 2.4)
+
+    def test_13_huge_cap_and_huge_estimate_exact(self):
+        # Both sides beyond float range: the comparison is exact.
+        # Estimate 10**400 * 2 * 1.2 against cap 10**400 * 0.8.
+        policy = make_policy(model_prices={"model-mid": 2})
+        contract = make_contract(
+            budget={"max_tokens": 10 ** 400,
+                    "max_cost_usd": 10 ** 400})
+        result = run_eligible(contract=contract, policy=policy)
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("over_budget", reason_codes(d))
+
+    def test_13_huge_cap_reserve_fraction_one(self):
+        # reserve_fraction 1.0 makes the true threshold exactly 0,
+        # so any positive estimate is over, however large the cap.
+        policy = make_policy(model_prices={"model-mid": 2},
+                             acceptance_reserve_fraction=1.0)
+        contract = make_contract(
+            budget={"max_tokens": 100, "max_cost_usd": 10 ** 400})
+        result = run_eligible(contract=contract, policy=policy)
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("over_budget", reason_codes(d))
+
+    def test_13_huge_cap_missing_price_budget_unknown(self):
+        policy = make_policy(model_prices={})
+        contract = make_contract(
+            budget={"max_tokens": 1000, "max_cost_usd": 10 ** 400})
+        result = run_eligible(contract=contract, policy=policy)
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("budget_unknown", reason_codes(d))
+
+    def test_13_uncapped_zero_price_huge_tokens_cost_zero(self):
+        # The uncapped path reports the exact estimate too: a free
+        # model costs 0.0, not inf, at any token count.
+        policy = make_policy(model_prices={"model-mid": 0.0})
+        contract = make_contract(budget={"max_tokens": 10 ** 400})
+        result = run_eligible(contract=contract, policy=policy)
+        d = decision_for(result, "agent-a")
+        self.assertTrue(d["eligible"])
+        self.assertEqual(d["estimated_cost"], 0.0)
+
+    def test_13_zero_price_huge_tokens_eligible(self):
+        # A free model costs exactly zero at any token count.
+        policy = make_policy(model_prices={"model-mid": 0.0})
+        contract = make_contract(
+            budget={"max_tokens": 10 ** 400, "max_cost_usd": 1.0})
+        result = run_eligible(contract=contract, policy=policy)
+        d = decision_for(result, "agent-a")
+        self.assertTrue(d["eligible"])
+        self.assertNotIn("over_budget", reason_codes(d))
+        self.assertEqual(d["estimated_cost"], 0.0)
 
 
 class TestGroup14Inline(RouterTestBase):
@@ -902,6 +1152,241 @@ class TestGroup17ReserveSettle(RouterTestBase):
         spent_points = sum(e["points"] for e in agent["spent"])
         self.assertEqual(spent_points, 4)
 
+    def reserved_ledger(self, decision=None, version=1):
+        if decision is None:
+            decision, _ = self.chosen_decision()
+        out = call_would_reserve(decision, make_ledger(version=version),
+                                 version, NOW)
+        return out.get("ledger", out) if isinstance(out, dict) else out
+
+    def test_17_settle_records_identity(self):
+        ledger = self.reserved_ledger()
+        key = ledger["agents"]["agent-a"]["reserved"][0][
+            "idempotency_key"]
+        settled = R.settle(ledger, key, 4, NOW)
+        agent = settled["agents"]["agent-a"]
+        self.assertEqual(agent["settled_identities"],
+                         ['["task-1", 1, 1, "agent-a"]'])
+        self.assertIn(key, agent["settled_keys"])
+
+    def test_17_cross_route_reserve_after_settle_blocked(self):
+        # The tombstone binds the work, not the route: settling under
+        # "inline" must block a fresh reserve under "ws".
+        decision, _ = self.chosen_decision()
+        ledger = self.reserved_ledger(decision)
+        key = ledger["agents"]["agent-a"]["reserved"][0][
+            "idempotency_key"]
+        settled = R.settle(ledger, key, 4, NOW)
+        other_route = dict(decision, route_id="ws")
+        with self.assertRaises(ValueError):
+            call_would_reserve(other_route, settled,
+                               settled["version"], NOW)
+
+    def test_17_cross_route_live_reservation_blocked(self):
+        decision, _ = self.chosen_decision()
+        ledger = self.reserved_ledger(decision)
+        other_route = dict(decision, route_id="ws")
+        with self.assertRaises(ValueError):
+            call_would_reserve(other_route, ledger,
+                               ledger["version"], NOW)
+
+    def test_17_different_attempt_not_blocked(self):
+        decision, _ = self.chosen_decision()
+        ledger = self.reserved_ledger(decision)
+        key = ledger["agents"]["agent-a"]["reserved"][0][
+            "idempotency_key"]
+        settled = R.settle(ledger, key, 4, NOW)
+        attempt_two = dict(decision, route_id="ws", attempt=2)
+        out = call_would_reserve(attempt_two, settled,
+                                 settled["version"], NOW)
+        new_ledger = out.get("ledger", out) if isinstance(out, dict) else out
+        self.assertEqual(
+            len(new_ledger["agents"]["agent-a"]["reserved"]), 1)
+
+    def test_17_different_revision_not_blocked(self):
+        decision, _ = self.chosen_decision()
+        ledger = self.reserved_ledger(decision)
+        key = ledger["agents"]["agent-a"]["reserved"][0][
+            "idempotency_key"]
+        settled = R.settle(ledger, key, 4, NOW)
+        revised = dict(decision, route_id="ws", revision=2)
+        out = call_would_reserve(revised, settled,
+                                 settled["version"], NOW)
+        new_ledger = out.get("ledger", out) if isinstance(out, dict) else out
+        self.assertEqual(
+            len(new_ledger["agents"]["agent-a"]["reserved"]), 1)
+
+    def test_17_legacy_settled_keys_still_block(self):
+        # A ledger written before settled_identities existed still
+        # blocks an exact-key replay through settled_keys alone.
+        decision, _ = self.chosen_decision()
+        ledger = {"version": 1, "agents": {"agent-a": {
+            "spent": [], "reserved": [], "inflight": 0,
+            "last_assigned": None,
+            "settled_keys": ["task-1:1:1:agent-a:inline"]}}}
+        with self.assertRaises(ValueError):
+            call_would_reserve(decision, ledger, 1, NOW)
+
+    def test_17_expired_live_reservation_does_not_block(self):
+        # A live reservation whose lease has expired no longer holds
+        # the work; the same identity may reserve again.
+        decision, _ = self.chosen_decision()
+        ledger = self.reserved_ledger(decision)
+        other_route = dict(decision, route_id="ws")
+        later = NOW + timedelta(hours=2)
+        out = call_would_reserve(other_route, ledger,
+                                 ledger["version"], later)
+        new_ledger = out.get("ledger", out) if isinstance(out, dict) else out
+        self.assertEqual(
+            len(new_ledger["agents"]["agent-a"]["reserved"]), 2)
+
+    def test_17_reserve_malformed_inflight_raises(self):
+        decision, _ = self.chosen_decision()
+        for bad in (1.5, True, -1):
+            with self.subTest(inflight=bad):
+                ledger = {"version": 1, "agents": {"agent-a": {
+                    "spent": [], "reserved": [], "inflight": bad,
+                    "last_assigned": None}}}
+                with self.assertRaises(ValueError) as ctx:
+                    call_would_reserve(decision, ledger, 1, NOW)
+                self.assertIn("invalid_ledger", str(ctx.exception))
+
+    def test_17_reserve_integral_float_inflight_coerces(self):
+        decision, _ = self.chosen_decision()
+        ledger = {"version": 1, "agents": {"agent-a": {
+            "spent": [], "reserved": [], "inflight": 2.0,
+            "last_assigned": None}}}
+        out = call_would_reserve(decision, ledger, 1, NOW)
+        new_ledger = out.get("ledger", out) if isinstance(out, dict) else out
+        inflight = new_ledger["agents"]["agent-a"]["inflight"]
+        self.assertEqual(inflight, 3)
+        self.assertIsInstance(inflight, int)
+
+    def test_17_settle_malformed_inflight_raises(self):
+        ledger = self.reserved_ledger()
+        key = ledger["agents"]["agent-a"]["reserved"][0][
+            "idempotency_key"]
+        ledger["agents"]["agent-a"]["inflight"] = 1.5
+        with self.assertRaises(ValueError) as ctx:
+            R.settle(ledger, key, 4, NOW)
+        self.assertIn("invalid_ledger", str(ctx.exception))
+        # The failed settle changed nothing in the caller's ledger.
+        self.assertEqual(
+            len(ledger["agents"]["agent-a"]["reserved"]), 1)
+
+    def test_17_settle_integral_float_inflight(self):
+        ledger = self.reserved_ledger()
+        key = ledger["agents"]["agent-a"]["reserved"][0][
+            "idempotency_key"]
+        ledger["agents"]["agent-a"]["inflight"] = 1.0
+        settled = R.settle(ledger, key, 4, NOW)
+        self.assertEqual(settled["agents"]["agent-a"]["inflight"], 0)
+
+    def test_17_attempt_type_juggling_rejected(self):
+        # A decision whose attempt or revision is not an int is
+        # invalid input, not a fresh identity for settled work.
+        decision, _ = self.chosen_decision()
+        ledger = self.reserved_ledger(decision)
+        key = ledger["agents"]["agent-a"]["reserved"][0][
+            "idempotency_key"]
+        settled = R.settle(ledger, key, 4, NOW)
+        for patch in ({"attempt": "1"}, {"attempt": 1.0},
+                      {"attempt": True}, {"revision": "1"},
+                      {"attempt": {1, 2}}):
+            with self.subTest(patch=repr(patch)):
+                juggled = dict(decision, route_id="ws", **patch)
+                with self.assertRaises(ValueError):
+                    call_would_reserve(juggled, settled,
+                                       settled["version"], NOW)
+
+    def test_17_settle_record_missing_attempt_tombstones(self):
+        # A foreign record without an attempt field settles into
+        # the attempt-1 identity, the same default the live check
+        # applies: settling must not weaken the block.
+        record = {"points": 4, "effort_points": 4, "task_id": "task-1",
+                  "revision": 1, "route_id": "inline",
+                  "agent_id": "agent-a", "model_ref": "model-mid",
+                  "idempotency_key": "legacy-key-1",
+                  "lease_expires_at": ts(NOW + timedelta(hours=1))}
+        ledger = {"version": 1, "agents": {"agent-a": {
+            "spent": [], "reserved": [record], "inflight": 1,
+            "last_assigned": None}}}
+        settled = R.settle(ledger, "legacy-key-1", 4, NOW)
+        agent = settled["agents"]["agent-a"]
+        self.assertEqual(agent["settled_identities"],
+                         ['["task-1", 1, 1, "agent-a"]'])
+        decision, _ = self.chosen_decision()
+        other_route = dict(decision, route_id="ws")
+        with self.assertRaises(ValueError):
+            call_would_reserve(other_route, settled,
+                               settled["version"], NOW)
+
+    def test_17_settle_record_string_attempt_tombstones(self):
+        # A foreign record whose attempt was serialized as a string
+        # still tombstones the int identity.
+        record = {"points": 4, "effort_points": 4, "task_id": "task-1",
+                  "revision": 1, "attempt": "1", "route_id": "inline",
+                  "agent_id": "agent-a", "model_ref": "model-mid",
+                  "idempotency_key": "legacy-key-2",
+                  "lease_expires_at": ts(NOW + timedelta(hours=1))}
+        ledger = {"version": 1, "agents": {"agent-a": {
+            "spent": [], "reserved": [record], "inflight": 1,
+            "last_assigned": None}}}
+        settled = R.settle(ledger, "legacy-key-2", 4, NOW)
+        self.assertEqual(
+            settled["agents"]["agent-a"]["settled_identities"],
+            ['["task-1", 1, 1, "agent-a"]'])
+
+    def test_17_null_attempt_record_blocks_and_tombstones(self):
+        # A JSON null attempt is the loose serialization of an
+        # absent attempt: it reads as attempt 1 while the record is
+        # live and tombstones as attempt 1 at settle.
+        record = {"points": 4, "effort_points": 4, "task_id": "task-1",
+                  "revision": 1, "attempt": None, "route_id": "inline",
+                  "agent_id": "agent-a", "model_ref": "model-mid",
+                  "idempotency_key": "foreign-key-null",
+                  "lease_expires_at": ts(NOW + timedelta(hours=1))}
+        ledger = {"version": 1, "agents": {"agent-a": {
+            "spent": [], "reserved": [record], "inflight": 1,
+            "last_assigned": None}}}
+        decision, _ = self.chosen_decision()
+        other_route = dict(decision, route_id="ws")
+        with self.assertRaises(ValueError):
+            call_would_reserve(other_route, ledger, 1, NOW)
+        settled = R.settle(ledger, "foreign-key-null", 4, NOW)
+        self.assertEqual(
+            settled["agents"]["agent-a"]["settled_identities"],
+            ['["task-1", 1, 1, "agent-a"]'])
+        with self.assertRaises(ValueError):
+            call_would_reserve(other_route, settled,
+                               settled["version"], NOW)
+
+    def test_17_float_string_attempt_record_tombstones(self):
+        # A foreign record whose attempt was serialized as "1.0"
+        # still tombstones the canonical int identity.
+        record = {"points": 4, "effort_points": 4, "task_id": "task-1",
+                  "revision": 1, "attempt": "1.0", "route_id": "inline",
+                  "agent_id": "agent-a", "model_ref": "model-mid",
+                  "idempotency_key": "legacy-key-3",
+                  "lease_expires_at": ts(NOW + timedelta(hours=1))}
+        ledger = {"version": 1, "agents": {"agent-a": {
+            "spent": [], "reserved": [record], "inflight": 1,
+            "last_assigned": None}}}
+        settled = R.settle(ledger, "legacy-key-3", 4, NOW)
+        self.assertEqual(
+            settled["agents"]["agent-a"]["settled_identities"],
+            ['["task-1", 1, 1, "agent-a"]'])
+
+    def test_17_settle_ignores_other_agents_bad_inflight(self):
+        ledger = self.reserved_ledger()
+        key = ledger["agents"]["agent-a"]["reserved"][0][
+            "idempotency_key"]
+        ledger["agents"]["agent-b"] = {
+            "spent": [], "reserved": [], "inflight": 1.5,
+            "last_assigned": None}
+        settled = R.settle(ledger, key, 4, NOW)
+        self.assertEqual(settled["agents"]["agent-a"]["reserved"], [])
+
 
 class TestParsers(RouterTestBase):
     """Parser rules from the spec: load_yaml, parse_contract, receipts."""
@@ -1011,11 +1496,117 @@ class TestGroup18Hardening(RouterTestBase):
         result = run_eligible(receipts=[older_true, newer_false])
         self.assertFalse(decision_for(result, "agent-a")["eligible"])
 
-    def test_18_receipt_without_model_ref_not_verified(self):
+    def test_18_receipt_without_model_ref_verifies(self):
+        # The model binding applies only when the receipt carries a
+        # model_ref: an absent one binds nothing. (Re-pinned in the
+        # fix round for Morgiana's re-grade of 9b17836, behavior
+        # change (a): the pre-808ee80 posture, restored by
+        # coordinator decision in lieu of a spec amendment.)
         receipt = make_receipt()
         del receipt["model_ref"]
         result = run_eligible(receipts=[receipt])
-        self.assertFalse(decision_for(result, "agent-a")["eligible"])
+        self.assertTrue(decision_for(result, "agent-a")["eligible"])
+
+    def test_18_receipt_wrong_model_ref_not_verified(self):
+        receipt = make_receipt(model_ref="model-other")
+        result = run_eligible(receipts=[receipt])
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("needs_verification", reason_codes(d))
+
+    def test_18_receipt_no_model_ref_bad_epoch_not_verified(self):
+        # Dropping the binding does not drop the other checks.
+        receipt = make_receipt(epoch="epoch-0")
+        del receipt["model_ref"]
+        result = run_eligible(receipts=[receipt])
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("needs_verification", reason_codes(d))
+
+    def test_18_card_without_model_ref_receipt_with_not_verified(self):
+        # Asymmetric case, pinned: a receipt carrying a model_ref
+        # against a card carrying none is a mismatch, not a pass.
+        result = run_eligible(cards=[make_card(model_ref=None)])
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("needs_verification", reason_codes(d))
+
+    def test_18_nontrue_newest_result_blocks(self):
+        # Any newest result that is not bool True blocks, in every
+        # encoding a producer might emit; loosely encoded truth
+        # gains nothing.
+        for marker in (1, "true", "yes", 2, "TRUE", 0.0, "missing"):
+            with self.subTest(result=marker):
+                older_true = make_receipt(
+                    verified_at=ts(NOW - timedelta(hours=2)),
+                    result=True)
+                newer = make_receipt(
+                    verified_at=ts(NOW - timedelta(minutes=30)))
+                if marker == "missing":
+                    del newer["result"]
+                else:
+                    newer["result"] = marker
+                result = run_eligible(receipts=[older_true, newer])
+                d = decision_for(result, "agent-a")
+                self.assertFalse(d["eligible"])
+                self.assertIn("capability_false", reason_codes(d))
+
+    def test_18_older_nontrue_newer_true_verifies(self):
+        older = make_receipt(verified_at=ts(NOW - timedelta(hours=2)),
+                             result=1)
+        newer_true = make_receipt(
+            verified_at=ts(NOW - timedelta(hours=1)), result=True)
+        result = run_eligible(receipts=[older, newer_true])
+        self.assertTrue(decision_for(result, "agent-a")["eligible"])
+
+    def test_18_nontrue_naive_ts_blocks(self):
+        older_true = make_receipt(
+            verified_at=ts(NOW - timedelta(hours=2)), result=True)
+        newer = make_receipt(verified_at="2026-12-03T11:30:00",
+                             result=1)
+        result = run_eligible(receipts=[older_true, newer])
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("capability_false", reason_codes(d))
+
+    def test_18_nontrue_missing_probe_blocks(self):
+        # A blocking receipt blocks on its result alone; a malformed
+        # verifier trail does not soften it to "missing".
+        older_true = make_receipt(
+            verified_at=ts(NOW - timedelta(hours=2)), result=True)
+        newer = make_receipt(
+            verified_at=ts(NOW - timedelta(minutes=30)),
+            result="pending")
+        del newer["probe_id"]
+        result = run_eligible(receipts=[older_true, newer])
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("capability_false", reason_codes(d))
+
+    def test_18_same_ts_nontrue_blocks_either_order(self):
+        stamp = ts(NOW - timedelta(hours=1))
+        true_r = make_receipt(verified_at=stamp, result=True)
+        one_r = make_receipt(verified_at=stamp, result=1)
+        for receipts in ([true_r, one_r], [one_r, true_r]):
+            with self.subTest(order=[r["result"] for r in receipts]):
+                result = run_eligible(receipts=receipts)
+                d = decision_for(result, "agent-a")
+                self.assertFalse(d["eligible"])
+                self.assertIn("capability_false", reason_codes(d))
+
+    def test_18_future_nontrue_is_missing_not_revocation(self):
+        # A blocking receipt dated beyond the clock skew is not
+        # trustworthy evidence: it reads as malformed, and it does
+        # not fall back to the older true receipt either.
+        older_true = make_receipt(
+            verified_at=ts(NOW - timedelta(hours=2)), result=True)
+        future = make_receipt(
+            verified_at=ts(NOW + timedelta(days=30)), result="pending")
+        result = run_eligible(receipts=[older_true, future])
+        d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertNotIn("capability_false", reason_codes(d))
+        self.assertIn("needs_verification", reason_codes(d))
 
     def test_18_card_without_agent_id_reports_error(self):
         result = run_eligible(cards=[{"family": "x",
@@ -1032,6 +1623,68 @@ class TestGroup18Hardening(RouterTestBase):
         d = decision_for(result, "agent-a")
         self.assertTrue(d["eligible"])
         self.assertGreaterEqual(d["load_ratio"], 0)
+        # The leniency stands, but the skip is no longer silent.
+        self.assertEqual(d["ledger_skipped_entries"], 1)
+        self.assertIn("ledger_entries_skipped", reason_codes(d))
+
+    def test_18_skipped_entries_counted(self):
+        # Five malformed items (a non-dict and a negative-points and
+        # an unparseable-ts spent entry; a non-dict and a
+        # negative-points reserved entry) are counted once each,
+        # while the load math uses only the valid entries.
+        valid_ts = ts(NOW - timedelta(hours=1))
+        future_lease = ts(NOW + timedelta(hours=1))
+        ledger = {"version": 1, "agents": {"agent-a": {
+            "spent": ["junk",
+                      {"points": -5, "ts": valid_ts},
+                      {"points": 10, "ts": "not-a-date"},
+                      {"points": 10, "ts": valid_ts}],
+            "reserved": ["junk",
+                         {"points": -3,
+                          "lease_expires_at": future_lease},
+                         {"points": 5,
+                          "lease_expires_at": future_lease}],
+            "inflight": 0, "last_assigned": None}}}
+        result = run_eligible(ledger=ledger)
+        d = decision_for(result, "agent-a")
+        self.assertEqual(d["ledger_skipped_entries"], 5)
+        self.assertIn("ledger_entries_skipped", reason_codes(d))
+        self.assertAlmostEqual(d["load_ratio"], (10 + 5 + 4) / 48)
+        self.assertTrue(d["eligible"])
+
+    def test_18_clean_ledger_zero_skipped(self):
+        result = run_eligible()
+        d = decision_for(result, "agent-a")
+        self.assertEqual(d["ledger_skipped_entries"], 0)
+        self.assertNotIn("ledger_entries_skipped", reason_codes(d))
+
+    def test_18_expired_entries_not_counted_as_skipped(self):
+        # Legitimate expiry is not malformation: an out-of-window
+        # spent entry and an expired-lease reservation count
+        # neither as load nor as skips. An unparseable lease still
+        # counts toward reserved, and is not a skip either.
+        ledger = {"version": 1, "agents": {"agent-a": {
+            "spent": [{"points": 10,
+                       "ts": ts(NOW - timedelta(hours=48))}],
+            "reserved": [{"points": 3,
+                          "lease_expires_at":
+                              ts(NOW - timedelta(hours=1))},
+                         {"points": 7,
+                          "lease_expires_at": "not-a-date"}],
+            "inflight": 0, "last_assigned": None}}}
+        result = run_eligible(ledger=ledger)
+        d = decision_for(result, "agent-a")
+        self.assertEqual(d["ledger_skipped_entries"], 0)
+        self.assertAlmostEqual(d["load_ratio"], (0 + 7 + 4) / 48)
+
+    def test_18_parse_error_skipped_is_none(self):
+        # When the ledger fails to parse, the skipped count is
+        # unknown: None, never a confident 0.
+        ledger = make_ledger(inflight={"agent-a": 1.5})
+        result = run_eligible(ledger=ledger)
+        d = decision_for(result, "agent-a")
+        self.assertIn("parse_error", reason_codes(d))
+        self.assertIsNone(d["ledger_skipped_entries"])
 
     def test_18_negative_price_budget_unknown(self):
         policy = make_policy(model_prices={"model-mid": -5})
