@@ -218,7 +218,17 @@ Schema and procedure: `logging/schema.md`. Binding points for workflow:
   clean state.
 - Continuous: stall watch (open spans with no progress marker for 15
   minutes get poked, then restarted; check delivery before calling an
-  agent silent).
+  agent silent). Message an agent only when it must act: a task, a
+  question needing its answer, an approval to unblock, or a verdict
+  that changes its next step. Routine status ("standing by", "no
+  action needed") is never sent; status lives in the ticket, the
+  board, and the run log, not in chat sends. The reply-latency
+  expectation applies only when a message needs a reply (a
+  question, a blocker, a decision needed, a new instruction).
+  If nothing is needed, send nothing, whatever the message type:
+  replying to a message that needs no reply, such as an "ok,
+  understood", only makes two agents acknowledge each other
+  forever.
 - Per cycle: converge check against artifacts; metrics vs baseline; kill
   criterion review; anti-rut check review (zero dissent, zero overturns,
   identical phrasing, same error repeated, pushback silence).
