@@ -533,16 +533,35 @@ def validate_contract(contract, now):
     return errors
 
 
+def _result_is_false(result):
+    """True when a receipt result encodes false, bool or not.
+
+    YAML and JSON producers also emit 0 or "false"; selection treats
+    those as revocations, never skips them. True still requires the
+    bool singleton, so a loosely encoded true gains nothing.
+    """
+    if result is False:
+        return True
+    if isinstance(result, bool):
+        return False
+    if isinstance(result, (int, float)):
+        return result == 0
+    if isinstance(result, str):
+        return result.strip().lower() == "false"
+    return False
+
+
 def _newest_receipt(receipts, agent_id, name, canonical_scope):
     """Return (receipt, verified_at, block_status) for the newest receipt.
 
     Selection runs over receipts matching (agent_id, name, scope) with a
-    bool result and a parseable timestamp, before any other validation,
-    so a malformed newest receipt is never skipped in favor of an older
-    one. block_status is "false" when a matching false receipt has an
-    unparseable timestamp (a revocation that cannot be ordered still
-    blocks), "missing" when same-timestamp true receipts disagree on
-    value, else None. The caller validates the returned receipt fully.
+    true result or a false-encoded result and a parseable timestamp,
+    before any other validation, so a malformed newest receipt is never
+    skipped in favor of an older one. block_status is "false" when a
+    matching false receipt has an unparseable timestamp (a revocation
+    that cannot be ordered still blocks), "missing" when same-timestamp
+    true receipts disagree on value, else None. The caller validates
+    the returned receipt fully.
     """
     best = None
     best_at = None
@@ -558,11 +577,16 @@ def _newest_receipt(receipts, agent_id, name, canonical_scope):
         if _canonical_scope(receipt.get("scope")) != canonical_scope:
             continue
         result = receipt.get("result")
-        if result is not True and result is not False:
+        if result is not True and not _result_is_false(result):
             continue
+        is_false = _result_is_false(result)
+        if is_false and result is not False:
+            # Normalize 0 / "false" encodings so the caller validates
+            # the receipt as the revocation it is.
+            receipt = dict(receipt, result=False)
         verified_at = _parse_ts(receipt.get("verified_at"))
         if verified_at is None:
-            if result is False:
+            if is_false:
                 block_status = "false"
             continue
         if best_at is None or verified_at > best_at:
@@ -571,7 +595,7 @@ def _newest_receipt(receipts, agent_id, name, canonical_scope):
             ambiguous = False
         elif verified_at == best_at:
             # Same-timestamp tie: false wins ties (safer).
-            if result is False and best.get("result") is True:
+            if is_false and best.get("result") is True:
                 best = receipt
                 best_at = verified_at
                 ambiguous = False
@@ -637,6 +661,20 @@ def _check_requirement(req, agent_id, receipts, policy, registry, moment,
     return "verified"
 
 
+def _family_excluded(family, exclude_families):
+    """True when a card family matches the contract exclusion list.
+
+    Cards normally carry one family name; a card carrying a list of
+    names is excluded when any of its names is excluded.
+    """
+    if isinstance(family, str):
+        return family in exclude_families
+    if isinstance(family, (list, tuple, set, frozenset)):
+        return any(isinstance(item, str) and item in exclude_families
+                   for item in family)
+    return False
+
+
 def _ledger_state(ledger, agent_id, moment):
     agents = (ledger or {}).get("agents") if isinstance(
         ledger, dict) else {}
@@ -674,8 +712,12 @@ def _ledger_state(ledger, agent_id, moment):
             continue
         reserved += points
     inflight = entry.get("inflight", 0)
-    if not _is_int(inflight):
-        inflight = 0
+    if isinstance(inflight, float) and inflight.is_integer():
+        inflight = int(inflight)
+    if not _is_int(inflight) or inflight < 0:
+        # Fail closed: eligible() turns this into a parse_error rather
+        # than reading a malformed count as spare capacity.
+        raise ValueError("invalid_ledger: inflight must be an int >= 0")
     last_stamp = _parse_ts(entry.get("last_assigned"))
     last_key = last_stamp.timestamp() if last_stamp else float("-inf")
     return spent, reserved, inflight, last_key, entry.get("last_assigned")
@@ -849,7 +891,8 @@ def eligible(contract, cards, receipts, policy, ledger, now):
         reasons = []
         hard_fail = False
         if agent_id in exclude_ids or (
-                family is not None and family in exclude_families):
+                family is not None and _family_excluded(
+                    family, exclude_families)):
             reasons.append("excluded")
             hard_fail = True
         inline_allowed = True
@@ -944,15 +987,24 @@ def eligible(contract, cards, receipts, policy, ledger, now):
         price = prices.get(model_ref) if isinstance(model_ref, str) else None
         estimated_cost = None
         if max_tokens is not None:
-            if _is_number(price) and price >= 0:
-                estimated_cost = max_tokens * price * 1.2
-                if max_cost is not None and estimated_cost > (
-                        max_cost * (1 - reserve_fraction)):
+            try:
+                if _is_number(price) and price >= 0:
+                    estimated_cost = max_tokens * price * 1.2
+                    if max_cost is not None and estimated_cost > (
+                            max_cost * (1 - reserve_fraction)):
+                        hard_fail = True
+                        reasons.append("over_budget")
+                elif max_cost is not None:
+                    hard_fail = True
+                    reasons.append("budget_unknown")
+            except OverflowError:
+                # Huge int inputs overflow float conversion, in the
+                # price check or the estimate; the estimate is
+                # unbounded, which is over any cap.
+                estimated_cost = float("inf")
+                if max_cost is not None:
                     hard_fail = True
                     reasons.append("over_budget")
-            elif max_cost is not None:
-                hard_fail = True
-                reasons.append("budget_unknown")
         try:
             spent, reserved, inflight, last_key, last_raw = _ledger_state(
                 ledger, agent_id, moment)
@@ -1051,8 +1103,8 @@ def would_reserve(decision, ledger, expected_version, now):
     points = decision.get("effort_points")
     task_id = decision.get("task_id")
     revision = decision.get("revision")
-    if not agent_id or not route_id or not _is_number(points) or (
-            points <= 0):
+    if not isinstance(agent_id, str) or not agent_id or (
+            not route_id) or not _is_number(points) or points <= 0:
         raise ValueError(
             "invalid_decision: agent_id, route_id and effort_points "
             "are required")
@@ -1091,6 +1143,12 @@ def would_reserve(decision, ledger, expected_version, now):
                 existing.get("idempotency_key") == idempotency_key):
             raise ValueError(
                 "duplicate_reservation: %s" % idempotency_key)
+    settled_keys = entry.get("settled_keys")
+    if isinstance(settled_keys, list):
+        for settled_key in settled_keys:
+            if settled_key == idempotency_key:
+                raise ValueError(
+                    "duplicate_reservation: %s" % idempotency_key)
     record = {
         "points": points,
         "effort_points": points,
@@ -1143,6 +1201,14 @@ def settle(ledger, reservation_key, actual_points, now):
             if isinstance(record, dict) and (
                     record.get("idempotency_key") == key):
                 del reserved[idx]
+                # Tombstone the key in this entry: a settled key must
+                # never reserve again (would_reserve checks this list).
+                settled_keys = entry.get("settled_keys")
+                if not isinstance(settled_keys, list):
+                    settled_keys = []
+                    entry["settled_keys"] = settled_keys
+                if key not in settled_keys:
+                    settled_keys.append(key)
                 if not isinstance(entry.get("spent"), list):
                     entry["spent"] = []
                 entry["spent"].append({
