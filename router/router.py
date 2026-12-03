@@ -146,6 +146,10 @@ def _format_ts(moment):
 def _is_number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
+    if isinstance(value, int):
+        # Ints are always finite; math.isfinite raises OverflowError
+        # on an int beyond float range.
+        return True
     return math.isfinite(value)
 
 
@@ -854,11 +858,17 @@ def eligible(contract, cards, receipts, policy, ledger, now):
     max_encoded = policy.get("max_inline_encoded_bytes")
     if isinstance(meta, list) and _is_number(max_encoded):
         total_encoded = 0
-        for item in meta:
-            if isinstance(item, dict) and _is_number(
-                    item.get("encoded_bytes")):
-                total_encoded += item.get("encoded_bytes")
-        inline_too_large = total_encoded > max_encoded
+        try:
+            for item in meta:
+                if isinstance(item, dict) and _is_number(
+                        item.get("encoded_bytes")):
+                    total_encoded += item.get("encoded_bytes")
+        except OverflowError:
+            # A float item summed with a huge int item overflows;
+            # fail closed as too large instead of crashing the call.
+            inline_too_large = True
+        else:
+            inline_too_large = total_encoded > max_encoded
     global_requires = contract.get("requires")
     if not isinstance(global_requires, list):
         global_requires = []
@@ -1377,7 +1387,12 @@ def verify_inline(package):
         if isinstance(content, str):
             encoded_total += len(content.encode("utf-8"))
         if _is_number(entry.get("byte_size")):
-            declared_total += entry.get("byte_size")
+            try:
+                declared_total += entry.get("byte_size")
+            except OverflowError:
+                # A float byte_size summed with a huge int byte_size
+                # overflows; the declared total cannot be trusted.
+                errors.append("byte_size total overflow: %r" % (name,))
         if raw is None:
             continue
         if entry.get("byte_size") != len(raw):

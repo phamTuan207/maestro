@@ -601,6 +601,30 @@ class TestGroup13Budget(RouterTestBase):
         result = run_eligible(contract=contract)
         self.assertTrue(decision_for(result, "agent-a")["eligible"])
 
+    def test_13_huge_max_tokens_over_budget(self):
+        # Regression: _is_number raised OverflowError on an int beyond
+        # float max, so validation rejected the budget before the
+        # estimate block in eligible() could ever run.
+        policy = make_policy(model_prices={"model-mid": 2})
+        contract = make_contract(
+            budget={"max_tokens": 10 ** 400, "max_cost_usd": 1.0})
+        result = run_eligible(contract=contract, policy=policy)
+        self.assertFalse(result.get("errors"))
+        d = decision_for(result, "agent-a")
+        self.assertIsNotNone(d)
+        self.assertFalse(d["eligible"])
+        self.assertIn("over_budget", reason_codes(d))
+
+    def test_13_huge_max_tokens_no_cap_eligible(self):
+        policy = make_policy(model_prices={"model-mid": 2})
+        contract = make_contract(budget={"max_tokens": 10 ** 400})
+        result = run_eligible(contract=contract, policy=policy)
+        self.assertFalse(result.get("errors"))
+        d = decision_for(result, "agent-a")
+        self.assertIsNotNone(d)
+        self.assertTrue(d["eligible"])
+        self.assertNotIn("over_budget", reason_codes(d))
+
 
 class TestGroup14Inline(RouterTestBase):
     """Group 14: inline package pack and verify."""
@@ -679,6 +703,39 @@ class TestGroup14Inline(RouterTestBase):
                           "encoded_bytes": 3000}])
         result = run_eligible(contract=contract)
         d = decision_for(result, "agent-a")
+        self.assertFalse(d["eligible"])
+        self.assertIn("inline_too_large", reason_codes(d))
+
+    def test_14_verify_mixed_huge_byte_size_no_crash(self):
+        # Regression: a float byte_size summed with a huge int
+        # byte_size raised OverflowError out of verify_inline once
+        # _is_number stopped rejecting the huge int; the accumulation
+        # now records an error and the package fails closed.
+        pkg = {"files": [
+            {"logical_name": "a.txt", "byte_size": 1.5,
+             "sha256": "x", "encoding": "utf-8", "content": "hi"},
+            {"logical_name": "b.txt", "byte_size": 10 ** 400,
+             "sha256": "y", "encoding": "utf-8", "content": "yo"}]}
+        result = R.verify_inline(pkg)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["errors"])
+
+    def test_14_inputs_meta_mixed_huge_int_no_crash(self):
+        # Regression: a float encoded_bytes summed with a huge int
+        # encoded_bytes raised OverflowError out of eligible() once
+        # _is_number stopped rejecting the huge int; the precompute
+        # now fails closed as inline_too_large.
+        contract = make_contract(
+            routes=[{"id": "inline", "delivery": "inline_full",
+                     "requires": ["inline_receive"]}],
+            inputs_meta=[{"id": "in-1", "byte_size": 0,
+                          "encoded_bytes": 1.5},
+                         {"id": "in-2", "byte_size": 0,
+                          "encoded_bytes": 10 ** 400}])
+        result = run_eligible(contract=contract)
+        self.assertFalse(result.get("errors"))
+        d = decision_for(result, "agent-a")
+        self.assertIsNotNone(d)
         self.assertFalse(d["eligible"])
         self.assertIn("inline_too_large", reason_codes(d))
 
