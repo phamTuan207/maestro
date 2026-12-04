@@ -1,0 +1,9 @@
+RECEIPT
+agent: mei
+record: pilot-prep-record-mei-20261204.md
+record_sha256: adde5be37637ba7442cf3d81984989618804304393b2456d405342dcd1c1522d
+repo: phamTuan207/delivery-rehearsal
+branch: handoff-mei
+commit: <COMMIT_SHA>
+posted_by: Maki on behalf of mei, under the maestro-mei GitHub App (App ID 6044564, installation 188694884)
+created_utc: 2026-12-04T11:27:10Z
