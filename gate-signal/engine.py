@@ -1,20 +1,43 @@
 """Escalation engine for the gate-signal relay (draft section 4).
 
-tick(now) scans the durable next_action_due of every open incident and
-emits each due stage through a sender callable, in order; a late tick
-executes every already-due step at once. Deadlines count from red_at:
-send at once, resend at +30s, escalate at +60s, takeover offer at
-+120s, backup on-call at +300s repeating every 300s. After an ACK, one
-remind fires at owner_ack_at + 600s if the check is still red (the due
-time is set by Store.record_ack).
+tick(now) scans the durable next_action_due of every open incident
+and emits each due stage through a sender callable, in order; a late
+tick executes every already-due step at once.
+
+Clock anchor (coordinator ruling 2026-12-06): the 30/60/120/300
+escalation ladder measures from relay receipt time (detected_at),
+never from red_at — anchoring to red_at can fire resend or escalate
+before the first send when detection lags. red_at remains the start
+point only for measuring the 60s red-to-ACK done-bar
+(Store.ack_latency_seconds). After an ACK, one remind fires at
+owner_ack_at + 600s if the check is still red (the due time is set
+by Store.record_ack).
+
+Production driver (fix B3): poller.main consumes the bridge outbox
+and calls tick every cycle; `python3 engine.py` runs the same tick
+on a short local loop for the pilot, and `--takeover <id>` records a
+real coordinator takeover (fix M15: takeover_at is stamped only by
+that explicit event, never by the clock).
+
+Send atomicity (fix M6): the delivery row is recorded BEFORE the
+sender runs, keyed by (incident, stage); a crash or a sender failure
+after the record never re-sends the stage — the next tick sees the
+row and only advances. The outbox sender flushes and fsyncs.
+
+Resend gate (fix M7): at the resend stage the engine re-reads the
+bridge delivery receipt; when a receipt row exists for the incident
+the message is known visible and the resend is skipped.
 
 The default sender appends JSON lines to an outbox file next to the
 store; momo's bridge plugs in later by replacing the callable. This
 build sends nothing to any chat.
 """
 
+import argparse
 import json
 import logging
+import os
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -22,10 +45,11 @@ import store as store_mod
 
 log = logging.getLogger("gate-signal.engine")
 
-# Stage -> seconds after red_at at which the NEXT stage falls due.
+# Stage -> seconds after detected_at at which the NEXT stage falls due.
 NEXT_DUE = {"send": 30, "resend": 60, "escalate": 120, "takeover": 300}
 NEXT_STAGE = {"send": "resend", "resend": "escalate",
-              "escalate": "takeover", "takeover": "backup", "backup": "backup"}
+              "escalate": "takeover", "takeover": "backup",
+              "backup": "backup"}
 BACKUP_EVERY = 300
 
 
@@ -41,12 +65,44 @@ def chat_message(inc):
     ])
 
 
+def stage_message(inc, stage):
+    repo_short = (inc.get("repo") or "").split("/")[-1]
+    line2 = "%s#%s %s failed on %s" % (
+        repo_short, inc["pr_number"], inc["check_name"],
+        inc["head_sha"][:7])
+    if stage in ("send", "resend"):
+        return chat_message(inc)
+    if stage == "escalate":
+        return "\n".join([
+            "GATE ESCALATED " + inc["id"], line2,
+            inc.get("url") or "",
+            "No ACK within 60s of detection. Reply exactly: ACK "
+            + inc["id"]])
+    if stage == "takeover":
+        return "\n".join([
+            "GATE TAKEOVER OFFER " + inc["id"], line2,
+            inc.get("url") or "",
+            "Unowned 120s after detection. A coordinator takeover is"
+            " a separate logged event, never an author ACK."])
+    if stage == "backup":
+        return "\n".join([
+            "GATE BACKUP " + inc["id"], line2, inc.get("url") or "",
+            "Still unowned; backup on-call paged."])
+    if stage == "remind":
+        return "\n".join([
+            "GATE REMIND " + inc["id"], line2, inc.get("url") or "",
+            "ACKed but still red 10 minutes later."])
+    return line2
+
+
 def outbox_sender(db_path):
     outbox = Path(db_path).parent / "outbox.jsonl"
 
     def send(action):
         with open(outbox, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(action) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
 
     return send
 
@@ -98,14 +154,29 @@ def consume_bridge_outbox(store, path):
 
 
 class Engine:
-    def __init__(self, store, sender=None):
+    def __init__(self, store, sender=None, coordinator_chat=None,
+                 oncall_chat=None):
         self.store = store
         self.sender = sender if sender is not None \
             else outbox_sender(store.path)
+        # Fix M15: escalation actions carry a coordinator/on-call
+        # target, never just the author's chat.
+        self.coordinator_chat = coordinator_chat or os.environ.get(
+            "GATE_SIGNAL_COORDINATOR_CHAT")
+        self.oncall_chat = oncall_chat or os.environ.get(
+            "GATE_SIGNAL_ONCALL_CHAT") or self.coordinator_chat
+
+    def _target(self, inc, stage):
+        if stage in ("send", "resend", "remind"):
+            return inc["target_chat"]
+        if stage == "escalate":
+            return self.coordinator_chat or inc["target_chat"]
+        return self.oncall_chat or inc["target_chat"]
 
     def tick(self, now=None):
         now = store_mod.coerce_ts(now or store_mod.now_ts())
         actions = []
+        actions.extend(self._emit_notices(now))
         for inc in self.store.due_incidents(now):
             # Fix B9: per-incident isolation — one poisoned row must
             # never abort the tick and starve every other incident.
@@ -116,6 +187,32 @@ class Engine:
                               inc.get("id"))
         return actions
 
+    def _emit_notices(self, now):
+        """Delivery consumer (fix M8): emit queued resolved_notice
+        and summary_notice rows exactly once each."""
+        out = []
+        for row in self.store.pending_notices():
+            inc = self.store.get_incident(row["incident_id"])
+            if inc is None:
+                self.store.mark_notice_emitted(row["id"])
+                continue
+            if row["kind"] == "resolved_notice":
+                message = "RESOLVED %s green, no action needed" % inc["id"]
+            else:
+                message = ("RESOLVED %s green before first send,"
+                           " no action needed" % inc["id"])
+            action = {
+                "incident_id": inc["id"], "kind": row["kind"],
+                "author": inc["author"], "target_chat": inc["target_chat"],
+                "repo": inc["repo"], "pr": inc["pr_number"],
+                "check": inc["check_name"], "at": now,
+                "message": message,
+            }
+            self.sender(action)
+            self.store.mark_notice_emitted(row["id"])
+            out.append(action)
+        return out
+
     def _run_due(self, inc, now):
         out = []
         while inc is not None and inc["next_action_due"] \
@@ -124,44 +221,109 @@ class Engine:
             stage = inc["stage"]
             if inc["status"] == "acked" and stage != "remind":
                 break
+            if stage == "resend" and self.store.delivery_exists(
+                    inc["id"], "receipt"):
+                # Fix M7: the bridge receipt says the message is
+                # visible; resending would be a duplicate wake.
+                log.info("resend skipped for %s: receipt on file",
+                         inc["id"])
+                self._advance(inc, stage, now)
+                inc = self.store.get_incident(inc["id"])
+                continue
             action = {
                 "incident_id": inc["id"], "kind": stage,
-                "author": inc["author"], "target_chat": inc["target_chat"],
+                "author": inc["author"],
+                "target_chat": self._target(inc, stage),
+                "coordinator_chat": self.coordinator_chat,
                 "repo": inc["repo"], "pr": inc["pr_number"],
                 "check": inc["check_name"], "at": now,
+                "message": stage_message(inc, stage),
             }
-            if stage in ("send", "resend"):
-                action["message"] = chat_message(inc)
-            self.sender(action)
-            self.store.record_delivery(inc["id"], stage, now)
-            out.append(action)
+            # Fix M6: record first, then send, then advance. The
+            # idempotency key is (incident, stage, due time): if that
+            # row already exists (crash or sender failure after the
+            # record), never send that firing twice — only advance.
+            # A repeating stage (backup) fires once per due time.
+            due_key = "due:" + inc["next_action_due"]
+            if not self.store.delivery_exists_for(inc["id"], stage,
+                                                  due_key):
+                self.store.record_delivery(inc["id"], stage, now,
+                                           detail=due_key)
+                self.sender(action)
+                out.append(action)
             self._advance(inc, stage, now)
             inc = self.store.get_incident(inc["id"])
         return out
 
     def _advance(self, inc, stage, now):
-        red_at = store_mod.parse_ts(inc["red_at"])
+        # Ruling 2026-12-06: the ladder is anchored to detected_at
+        # (relay receipt), not red_at.
+        anchor = store_mod.parse_ts(inc["detected_at"] or inc["red_at"])
         if stage == "send":
             self.store.update_incident(
                 inc["id"], sent_at=now, stage="resend",
                 next_action_due=store_mod.fmt_ts(
-                    red_at + timedelta(seconds=NEXT_DUE["send"])))
+                    anchor + timedelta(seconds=NEXT_DUE["send"])))
         elif stage in ("resend", "escalate"):
             self.store.update_incident(
                 inc["id"], stage=NEXT_STAGE[stage],
                 next_action_due=store_mod.fmt_ts(
-                    red_at + timedelta(seconds=NEXT_DUE[stage])))
+                    anchor + timedelta(seconds=NEXT_DUE[stage])))
         elif stage == "takeover":
-            self.store.update_incident(
-                inc["id"], takeover_at=now, stage="backup",
-                next_action_due=store_mod.fmt_ts(
-                    red_at + timedelta(seconds=NEXT_DUE["takeover"])))
-        elif stage == "backup":
-            previous = store_mod.parse_ts(inc["next_action_due"])
+            # Fix M15: the clock never stamps takeover_at; only
+            # Store.record_takeover (an explicit event) does.
             self.store.update_incident(
                 inc["id"], stage="backup",
                 next_action_due=store_mod.fmt_ts(
-                    previous + timedelta(seconds=BACKUP_EVERY)))
+                    anchor + timedelta(seconds=NEXT_DUE["takeover"])))
+        elif stage == "backup":
+            # Fix M14: at most one backup per tick — when far behind,
+            # the next backup is due one interval from now, not from
+            # the stale due time.
+            self.store.update_incident(
+                inc["id"], stage="backup",
+                next_action_due=store_mod.fmt_ts(
+                    store_mod.parse_ts(now)
+                    + timedelta(seconds=BACKUP_EVERY)))
         elif stage == "remind":
             self.store.update_incident(
                 inc["id"], stage="done", next_action_due=None)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="gate-signal escalation driver")
+    parser.add_argument("--db", default=os.path.expanduser(
+        "~/workspace/gate-signal-relay/data/relay.db"))
+    parser.add_argument("--interval", type=int, default=5,
+                        help="seconds between ticks (default 5)")
+    parser.add_argument("--bridge-outbox", default=None,
+                        help="bridge outbox JSONL (default: next to the db)")
+    parser.add_argument("--takeover", default=None,
+                        help="record a coordinator takeover for this"
+                             " incident id and exit")
+    parser.add_argument("--by", default=None,
+                        help="who took over (with --takeover)")
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args()
+    os.makedirs(os.path.dirname(args.db), exist_ok=True)
+    store = store_mod.Store(args.db)
+    if args.takeover:
+        row = store.record_takeover(args.takeover, store_mod.now_ts(),
+                                    by=args.by)
+        print(json.dumps(row))
+        return 0 if row else 2
+    eng = Engine(store)
+    outbox = args.bridge_outbox or str(
+        Path(args.db).parent / "bridge-outbox.jsonl")
+    while True:
+        intake = consume_bridge_outbox(store, outbox)
+        actions = eng.tick()
+        print(json.dumps({"intake": intake, "actions": len(actions)}))
+        if args.once:
+            return 0
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

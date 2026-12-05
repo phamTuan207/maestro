@@ -447,6 +447,15 @@ class Store:
             " LIMIT 1", (iid, kind))
         return cur.fetchone() is not None
 
+    def delivery_exists_for(self, iid, kind, detail):
+        """Idempotency check for one scheduled stage firing (fix M6):
+        the key is (incident, kind, due timestamp), so a repeating
+        stage like backup can still fire for each new due time."""
+        cur = self.conn.execute(
+            "SELECT 1 FROM deliveries WHERE incident_id = ? AND kind = ?"
+            " AND detail = ? LIMIT 1", (iid, kind, detail))
+        return cur.fetchone() is not None
+
     def pending_notices(self):
         """Delivery rows queued by mark_green, not yet emitted (M8)."""
         cur = self.conn.execute(

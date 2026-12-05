@@ -434,7 +434,9 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual([a["kind"] for a in eng.tick(ts(30))], ["resend"])
         self.assertEqual([a["kind"] for a in eng.tick(ts(60))], ["escalate"])
         self.assertEqual([a["kind"] for a in eng.tick(ts(120))], ["takeover"])
-        self.assertEqual(st.get_incident(iid)["takeover_at"], ts(120))
+        # Fix M15: the escalation clock never stamps takeover_at;
+        # only an explicit record_takeover event does.
+        self.assertIsNone(st.get_incident(iid)["takeover_at"])
 
     def test_late_tick_executes_all_due_in_order(self):
         st = self.make_store()
@@ -444,6 +446,133 @@ class GateSignalTest(unittest.TestCase):
         kinds = [a["kind"] for a in eng.tick(ts(400))]
         self.assertEqual(kinds, ["send", "resend", "escalate", "takeover",
                                  "backup"])
+
+    def test_m13_ladder_anchored_to_detected_at(self):
+        # Ruling 2026-12-06: the ladder measures from detected_at.
+        # A red detected 240s late starts its ladder at detection;
+        # anchored to red_at, every stage would fire in one tick.
+        st = self.make_store()
+        result = receiver.ingest(st, make_event(red_at=T0), REQUIRED,
+                                 REGISTRATION, now=ts(240))
+        self.assertEqual(result["status"], "created")
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        self.assertEqual([a["kind"] for a in eng.tick(ts(240))], ["send"])
+        self.assertEqual(eng.tick(ts(269)), [])
+        self.assertEqual([a["kind"] for a in eng.tick(ts(270))], ["resend"])
+        self.assertEqual([a["kind"] for a in eng.tick(ts(300))],
+                         ["escalate"])
+        # red_at still anchors the red-to-ACK done-bar measurement.
+        inc = st.get_incident(result["incident"]["id"])
+        self.assertEqual(inc["red_at"], T0)
+        self.assertEqual(inc["detected_at"], ts(240))
+
+    def test_m6_no_double_send_after_sender_failure(self):
+        # Fix M6: the delivery row is recorded before the sender
+        # runs; a sender failure after the record never re-sends.
+        st = self.make_store()
+        result = ingest_payload(st, check_run_payload())
+        iid = result["incident"]["id"]
+        calls = []
+
+        def flaky(action):
+            calls.append(action)
+            raise RuntimeError("sender died after recording")
+
+        eng = engine_mod.Engine(st, sender=flaky)
+        self.assertEqual(eng.tick(T0), [])
+        self.assertEqual(len(calls), 1)
+        good = []
+        eng2 = engine_mod.Engine(st, sender=good.append)
+        self.assertEqual(eng2.tick(T0), [])
+        self.assertEqual(good, [])
+        inc = st.get_incident(iid)
+        self.assertEqual(inc["stage"], "resend")
+        self.assertEqual(inc["sent_at"], T0)
+
+    def test_m7_resend_skipped_with_receipt(self):
+        # Fix M7: with a bridge delivery receipt on file, the +30s
+        # stage does not resend; the ladder still advances.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        st.record_delivery(inc["id"], "receipt", ts(10))
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        self.assertEqual(eng.tick(ts(30)), [])
+        self.assertEqual(st.get_incident(inc["id"])["stage"], "escalate")
+        kinds = [a["kind"] for a in eng.tick(ts(60))]
+        self.assertEqual(kinds, ["escalate"])
+
+    def test_m14_backup_catchup_one_per_tick(self):
+        # Fix M14: a very late tick emits at most one backup action.
+        st = self.make_store()
+        ingest_payload(st, check_run_payload())
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        kinds = [a["kind"] for a in eng.tick(ts(3 * 3600))]
+        self.assertEqual(kinds, ["send", "resend", "escalate",
+                                 "takeover", "backup"])
+        self.assertEqual(eng.tick(ts(3 * 3600 + 299)), [])
+        self.assertEqual([a["kind"] for a in eng.tick(ts(3 * 3600 + 300))],
+                         ["backup"])
+
+    def test_m15_takeover_targets_and_explicit_event(self):
+        # Fix M15: escalate routes to the coordinator, takeover to
+        # on-call, both carry message text; takeover_at is set only
+        # by record_takeover, which stops the ladder.
+        st = self.make_store()
+        result = ingest_payload(st, check_run_payload())
+        iid = result["incident"]["id"]
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append,
+                                coordinator_chat="coord-main",
+                                oncall_chat="oncall-main")
+        eng.tick(T0)
+        escalate = [a for a in eng.tick(ts(60)) if a["kind"] == "escalate"]
+        self.assertEqual(len(escalate), 1)
+        self.assertEqual(escalate[0]["target_chat"], "coord-main")
+        self.assertIn("GATE ESCALATED", escalate[0]["message"])
+        takeover = eng.tick(ts(120))
+        self.assertEqual(takeover[0]["target_chat"], "oncall-main")
+        self.assertIn("GATE TAKEOVER OFFER", takeover[0]["message"])
+        self.assertIsNone(st.get_incident(iid)["takeover_at"])
+        row = st.record_takeover(iid, ts(200), by="muse")
+        self.assertEqual(row["takeover_at"], ts(200))
+        self.assertEqual(row["status"], "taken_over")
+        self.assertEqual(eng.tick(ts(10000)), [])
+
+    def test_m8_resolved_and_summary_notices_emitted(self):
+        # Fix M8: the delivery consumer emits the queued
+        # resolved_notice (sent incident) and summary_notice
+        # (self-resolved incident), exactly once each.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        green = check_run_payload(id=90000000009, conclusion="success",
+                                  completed_at=ts(300))
+        outcome = ingest_payload(st, green, now=ts(300))
+        self.assertEqual(outcome["status"], "green")
+        self.assertEqual(st.get_incident(inc["id"])["status"], "resolved")
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        actions = eng.tick(ts(300))
+        notices = [a for a in actions if a["kind"] == "resolved_notice"]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["message"],
+                         "RESOLVED %s green, no action needed" % inc["id"])
+        self.assertEqual(eng.tick(ts(400)), [])
+        # Unsent incident: summary, not a wake.
+        result = ingest_payload(st, check_run_payload(
+            id=90000000021, check_suite={"id": 90000000022}))
+        iid2 = result["incident"]["id"]
+        green2 = check_run_payload(
+            id=90000000023, check_suite={"id": 90000000022},
+            conclusion="success", completed_at=ts(500))
+        ingest_payload(st, green2, now=ts(500))
+        self.assertEqual(st.get_incident(iid2)["status"], "self_resolved")
+        actions = eng.tick(ts(500))
+        summaries = [a for a in actions if a["kind"] == "summary_notice"]
+        self.assertEqual(len(summaries), 1)
+        self.assertIn("RESOLVED " + iid2, summaries[0]["message"])
 
     # -- budget guard ---------------------------------------------------------
 
