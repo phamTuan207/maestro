@@ -848,6 +848,78 @@ class GateSignalTest(unittest.TestCase):
         again = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(again, {"acks": 0, "receipts": 0})
 
+    def test_m10_checks_array_and_gate_list(self):
+        # Fix M10: requiredness reads the protection `checks` array
+        # as well as `contexts`, and the local gate list alone is a
+        # valid requiredness source when protection is unavailable.
+        st = self.make_store()
+        routes = repo_routes([pr_obj(1372)])
+        protection_url = "%s/repos/%s/branches/main/protection/" \
+            "required_status_checks" % (API, REPO)
+        routes[protection_url] = (200, {
+            "contexts": [],
+            "checks": [{"context": "arch-guard", "app_id": 123}]}, None)
+        cr = check_run_payload()["check_run"]
+        routes["%s/repos/%s/commits/%s/check-runs?per_page=100"
+               % (API, REPO, SHA)] = (200, {"check_runs": [cr]}, None)
+        client = FakeClient(routes)
+        summary = poller.poll_cycle(
+            st, client, [{"id": REPO_ID, "full_name": REPO}], T0,
+            REGISTRATION)
+        self.assertEqual(summary["created"], 1)
+        # Gate list only: protection now 404s on a fresh store.
+        st2 = self.make_store("gate.db")
+        routes[protection_url] = (404, None, None)
+        client2 = FakeClient(routes)
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ,
+                             {"GATE_SIGNAL_REQUIRED_CHECKS": "arch-guard"}):
+            summary2 = poller.poll_cycle(
+                st2, client2, [{"id": REPO_ID, "full_name": REPO}], T0,
+                REGISTRATION)
+        self.assertEqual(summary2["created"], 1)
+
+    def test_m18_required_contexts_ttl_and_corrupt_cache(self):
+        # Fix M18: the protection cache is revalidated after its
+        # TTL; a corrupt entry is ignored, not a crash.
+        st = self.make_store()
+        routes = repo_routes([pr_obj(1372)])
+        client = FakeClient(routes)
+        repo = {"id": REPO_ID, "full_name": REPO}
+        protection_url = "%s/repos/%s/branches/main/protection/" \
+            "required_status_checks" % (API, REPO)
+        first = poller.required_contexts(st, client, repo, "main", T0)
+        self.assertEqual(first, {"arch-guard"})
+        calls = client.fetched.count(protection_url)
+        again = poller.required_contexts(st, client, repo, "main",
+                                         ts(100))
+        self.assertEqual(again, {"arch-guard"})
+        self.assertEqual(client.fetched.count(protection_url), calls)
+        later = poller.required_contexts(st, client, repo, "main",
+                                         ts(400))
+        self.assertEqual(later, {"arch-guard"})
+        self.assertEqual(client.fetched.count(protection_url), calls + 1)
+        st.set_cursor("required:%s:main" % REPO_ID, "not json {")
+        recovered = poller.required_contexts(st, client, repo, "main",
+                                             ts(500))
+        self.assertEqual(recovered, {"arch-guard"})
+
+    def test_minor_green_closes_when_requiredness_undetermined(self):
+        # Minor fix: a green closes its incident even when
+        # requiredness can no longer be determined at green time.
+        st = self.make_store()
+        red = receiver.ingest(st, make_event(), REQUIRED, REGISTRATION,
+                              now=T0)
+        self.assertEqual(red["status"], "created")
+        green = receiver.ingest(
+            st, make_event(outcome="green", red_at=ts(300)), None,
+            REGISTRATION, now=ts(300))
+        self.assertEqual(green["status"], "green")
+        self.assertEqual(green["matched"], 1)
+        self.assertEqual(st.get_incident(red["incident"]["id"])["status"],
+                         "self_resolved")
+
     # -- green, supersede, malformed, requiredness ------------------------------
 
     def test_green_self_resolves_unsent_incident(self):

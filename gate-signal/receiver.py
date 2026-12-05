@@ -76,6 +76,13 @@ def _outcome_from_check(status, conclusion):
     return "ignored"
 
 
+def gate_list_from_env():
+    """The local gate list (draft section 5): check names that are
+    required by local config, shared by both lanes (fix M10)."""
+    raw = os.environ.get("GATE_SIGNAL_REQUIRED_CHECKS") or ""
+    return {name.strip() for name in raw.split(",") if name.strip()}
+
+
 def _registration(registration, repo_id, pr):
     if registration is None:
         return None, None
@@ -128,14 +135,20 @@ def ingest(store, event, required_checks=None, registration=None, now=None):
     if error:
         log.warning("malformed event rejected: %s (%s)", error, event)
         return {"status": "malformed", "reason": error}
-    if required_checks is None:
-        return {"status": "not-required",
-                "reason": "requiredness undetermined"}
-    if event["check_name"] not in required_checks:
-        return {"status": "not-required", "reason": "check not required"}
     outcome = event.get("outcome")
     if outcome == "ignored":
         return {"status": "ignored"}
+    if outcome == "green":
+        # Greens are processed before the requiredness gate (minor
+        # fix): an incident can only exist if its check was required
+        # when it went red, so closing it must not depend on
+        # re-determining requiredness now.
+        pass
+    elif required_checks is None:
+        return {"status": "not-required",
+                "reason": "requiredness undetermined"}
+    elif event["check_name"] not in required_checks:
+        return {"status": "not-required", "reason": "check not required"}
     if outcome == "green":
         # Fix B2: pass the green event's own lineage; a green from a
         # different source, run or app must not close this incident.
@@ -359,9 +372,16 @@ def main():
     parser.add_argument("--config", default=None,
                         help="laptop-local JSON config with webhook_secret")
     args = parser.parse_args()
-    required = os.environ.get("GATE_SIGNAL_REQUIRED_CHECKS")
-    required_checks = ({name.strip() for name in required.split(",")
-                        if name.strip()} if required else None)
+    gate = gate_list_from_env()
+    required_checks = gate if gate else None
+    if required_checks is None:
+        # Fix M10: never silently drop every red with a 200 — shout.
+        print("WARNING: GATE_SIGNAL_REQUIRED_CHECKS is not set; the"
+              " webhook lane has NO requiredness configured and will"
+              " create zero incidents (all reds not-required)",
+              file=sys.stderr)
+        log.error("webhook lane started with no requiredness"
+                  " configured; all reds will be not-required")
     secret = webhook_secret(args.config)
     if secret is None:
         print("ERROR: no webhook secret configured (env"

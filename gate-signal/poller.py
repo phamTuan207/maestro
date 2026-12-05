@@ -183,24 +183,56 @@ def status_event(repo, pr_number, sha, status):
     }
 
 
-def required_contexts(store, client, repo, base):
+REQUIRED_TTL_SECONDS = 300
+
+
+def required_contexts(store, client, repo, base, now):
     """Required status check contexts for the PR's base branch.
 
-    Cached in the durable cursor. Returns a set, or None when
-    requiredness cannot be determined (draft: treat as optional).
+    Fix M10: reads both the legacy `contexts` list and the `checks`
+    array of the protection payload. Fix M18: the cache carries a
+    timestamp and is revalidated after a TTL; a corrupt cache entry
+    is ignored, and a failed refresh falls back to the stale cache
+    instead of treating every check as not-required. Returns a set,
+    or None when requiredness cannot be determined at all.
     """
     key = "required:%s:%s" % (repo["id"], base)
-    cached = store.get_cursor(key)
-    if cached is not None:
-        return set(json.loads(cached))
+    cached = None
+    raw = store.get_cursor(key)
+    if raw is not None:
+        try:
+            entry = json.loads(raw)
+            cached = set(entry["contexts"])
+            age = (store_mod.parse_ts(now)
+                   - store_mod.parse_ts(entry["at"])).total_seconds()
+            if age < REQUIRED_TTL_SECONDS:
+                return cached
+        except (ValueError, KeyError, TypeError):
+            cached = None
     status, data, _, _ = client.get(
         "%s/repos/%s/branches/%s/protection/required_status_checks"
         % (API, repo["full_name"], base))
     if status != 200 or not data:
-        return None
+        return cached
     contexts = set(data.get("contexts") or [])
-    store.set_cursor(key, json.dumps(sorted(contexts)))
+    for check in data.get("checks") or []:
+        if isinstance(check, dict) and check.get("context"):
+            contexts.add(check["context"])
+    store.set_cursor(key, json.dumps(
+        {"at": now, "contexts": sorted(contexts)}))
     return contexts
+
+
+def required_checks_for(store, client, repo, base, now):
+    """The one requiredness source shared by both lanes (fix M10):
+    branch-protection contexts union the local gate list. When
+    protection cannot be determined, the gate list alone decides;
+    with neither, requiredness is undetermined (None)."""
+    gate = receiver.gate_list_from_env()
+    contexts = required_contexts(store, client, repo, base, now)
+    if contexts is None:
+        return gate if gate else None
+    return contexts | gate
 
 
 def _next_link(headers):
@@ -353,8 +385,8 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                 continue  # stop degrades to open-red-only (fix M3)
             if state == "restricted" and not changed and not has_open:
                 continue
-            required = required_contexts(store, client, repo_view,
-                                          pr["base"])
+            required = required_checks_for(store, client, repo_view,
+                                           pr["base"], now)
             good, events, pending = _fetch_pr_events(
                 store, client, repo_view, pr)
             # Oldest first, so a green cannot be forgotten before its
