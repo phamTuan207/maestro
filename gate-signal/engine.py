@@ -208,6 +208,14 @@ class Engine:
                 "check": inc["check_name"], "at": now,
                 "message": message,
             }
+            if inc["target_chat"] is None:
+                # Undeliverable (B2 ruling): no chat to notify; the
+                # notice is recorded as such, never sent nowhere.
+                log.warning("notice %s for %s undeliverable: no"
+                            " target chat", row["kind"], inc["id"])
+                self.store.mark_notice_emitted(row["id"],
+                                               "undeliverable")
+                continue
             self.sender(action)
             self.store.mark_notice_emitted(row["id"])
             out.append(action)
@@ -239,12 +247,29 @@ class Engine:
                 "check": inc["check_name"], "at": now,
                 "message": stage_message(inc, stage),
             }
+            due_key = "due:" + inc["next_action_due"]
+            if action["target_chat"] is None:
+                # Undeliverable (coordinator B2 ruling, round 2):
+                # the incident is recorded but has no author/chat
+                # (or the stage's escalation chat is unset). Never
+                # call the sender, never stamp sent_at, never drop
+                # the incident: record the firing internally and let
+                # the ladder advance, so it keeps escalating.
+                if not self.store.delivery_exists_for(
+                        inc["id"], stage, due_key + ":undeliverable"):
+                    self.store.record_delivery(
+                        inc["id"], stage, now,
+                        detail=due_key + ":undeliverable")
+                    log.warning("undeliverable %s for %s: no target"
+                                " chat", stage, inc["id"])
+                self._advance(inc, stage, now, sent=False)
+                inc = self.store.get_incident(inc["id"])
+                continue
             # Fix M6: record first, then send, then advance. The
             # idempotency key is (incident, stage, due time): if that
             # row already exists (crash or sender failure after the
             # record), never send that firing twice — only advance.
             # A repeating stage (backup) fires once per due time.
-            due_key = "due:" + inc["next_action_due"]
             if not self.store.delivery_exists_for(inc["id"], stage,
                                                   due_key):
                 self.store.record_delivery(inc["id"], stage, now,
@@ -255,15 +280,19 @@ class Engine:
             inc = self.store.get_incident(inc["id"])
         return out
 
-    def _advance(self, inc, stage, now):
+    def _advance(self, inc, stage, now, sent=True):
         # Ruling 2026-12-06: the ladder is anchored to detected_at
-        # (relay receipt), not red_at.
+        # (relay receipt), not red_at. `sent` is False for an
+        # undeliverable firing: sent_at is stamped only when a send
+        # actually happened.
         anchor = store_mod.parse_ts(inc["detected_at"] or inc["red_at"])
         if stage == "send":
-            self.store.update_incident(
-                inc["id"], sent_at=now, stage="resend",
-                next_action_due=store_mod.fmt_ts(
-                    anchor + timedelta(seconds=NEXT_DUE["send"])))
+            fields = {"stage": "resend",
+                      "next_action_due": store_mod.fmt_ts(
+                          anchor + timedelta(seconds=NEXT_DUE["send"]))}
+            if sent:
+                fields["sent_at"] = now
+            self.store.update_incident(inc["id"], **fields)
         elif stage in ("resend", "escalate"):
             self.store.update_incident(
                 inc["id"], stage=NEXT_STAGE[stage],

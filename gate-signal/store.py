@@ -494,10 +494,10 @@ class Store:
             " ORDER BY id")
         return [dict(r) for r in cur.fetchall()]
 
-    def mark_notice_emitted(self, delivery_id):
+    def mark_notice_emitted(self, delivery_id, detail="emitted"):
         self.conn.execute(
-            "UPDATE deliveries SET detail = 'emitted' WHERE id = ?",
-            (delivery_id,))
+            "UPDATE deliveries SET detail = ? WHERE id = ?",
+            (detail, delivery_id))
         self.conn.commit()
 
     def record_takeover(self, iid, at, by=None):

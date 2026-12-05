@@ -53,6 +53,7 @@ from pathlib import Path
 
 import engine as engine_mod
 import receiver
+import registration as registration_mod
 import store as store_mod
 
 log = logging.getLogger("gate-signal.poller")
@@ -501,11 +502,17 @@ def main():
         return 2
     store = store_mod.Store(args.db)
     client = GitHubClient(store, token)
+    registration = registration_mod.default_registration()
+    if isinstance(registration, registration_mod.NullRegistrationSource):
+        print("WARNING: no registration source configured (env"
+              " GATE_SIGNAL_REGISTRATION_FILE); incidents will be"
+              " recorded but UNDELIVERABLE (fix RB2)")
     eng = engine_mod.Engine(store)
     outbox = args.bridge_outbox or str(
         Path(args.db).parent / "bridge-outbox.jsonl")
     while True:
-        summary = poll_cycle(store, client, repos, store_mod.now_ts())
+        summary = poll_cycle(store, client, repos, store_mod.now_ts(),
+                             registration)
         # Fix B3/M7: the production driver — bridge intake, then the
         # escalation tick, every cycle.
         summary["intake"] = engine_mod.consume_bridge_outbox(store, outbox)

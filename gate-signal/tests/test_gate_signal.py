@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import engine as engine_mod
 import poller
 import receiver
+import registration as registration_mod
 import store as store_mod
 from store import Store
 
@@ -580,6 +581,56 @@ class GateSignalTest(unittest.TestCase):
         summaries = [a for a in actions if a["kind"] == "summary_notice"]
         self.assertEqual(len(summaries), 1)
         self.assertIn("RESOLVED " + iid2, summaries[0]["message"])
+
+    def test_rb2_null_registration_records_undeliverable(self):
+        # Round-2 RB2 + coordinator B2 ruling: with the null
+        # registration source the incident is still recorded (never
+        # silently dropped) but undeliverable: the engine never
+        # calls the sender, never stamps sent_at, and the ladder
+        # keeps advancing internally to backup.
+        st = self.make_store()
+        result = receiver.ingest(
+            st, make_event(), REQUIRED,
+            registration_mod.NullRegistrationSource(), now=T0)
+        self.assertEqual(result["status"], "created")
+        inc = result["incident"]
+        self.assertIsNone(inc["author"])
+        self.assertIsNone(inc["target_chat"])
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        self.assertEqual(eng.tick(T0), [])
+        self.assertEqual(eng.tick(ts(400)), [])
+        self.assertEqual(sent, [])
+        after = st.get_incident(inc["id"])
+        self.assertEqual(after["status"], "open")
+        self.assertEqual(after["stage"], "backup")
+        self.assertIsNone(after["sent_at"])
+        self.assertTrue(st.delivery_exists_for(
+            inc["id"], "send", "due:" + T0 + ":undeliverable"))
+
+    def test_rb2_json_file_registration_source(self):
+        # Round-2 RB2: the generic JSON-file registration source
+        # (contents supplied locally, never committed) resolves the
+        # author and chat, and the incident becomes deliverable.
+        st = self.make_store()
+        reg_file = self.scratch / "registration.json"
+        reg_file.write_text(json.dumps(
+            {"%d:1372" % REPO_ID: {"author": "momo",
+                                   "target_chat": "momo-main"}}),
+            encoding="utf-8")
+        source = registration_mod.JsonFileRegistrationSource(reg_file)
+        result = receiver.handle_event(
+            st, "check_run", check_run_payload(), REQUIRED, source,
+            now=T0)
+        self.assertEqual(result["status"], "created")
+        inc = result["incident"]
+        self.assertEqual(inc["author"], "momo")
+        self.assertEqual(inc["target_chat"], "momo-main")
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        actions = eng.tick(T0)
+        self.assertEqual([a["kind"] for a in actions], ["send"])
+        self.assertEqual(actions[0]["target_chat"], "momo-main")
 
     # -- budget guard ---------------------------------------------------------
 

@@ -29,6 +29,7 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import registration as registration_mod
 import store as store_mod
 
 log = logging.getLogger("gate-signal.receiver")
@@ -84,8 +85,14 @@ def gate_list_from_env():
 
 
 def _registration(registration, repo_id, pr):
+    """Resolve (author, target_chat) through the registration
+    source (fix RB2, round 2): a RegistrationSource, a callable, or
+    a plain mapping. Unknown stays (None, None): the incident is
+    recorded but undeliverable, never silently dropped."""
     if registration is None:
         return None, None
+    if hasattr(registration, "lookup"):
+        return registration.lookup(repo_id, pr)
     if callable(registration):
         found = registration(repo_id, pr)
     else:
@@ -406,9 +413,14 @@ def main():
         log.error("no webhook secret configured; failing closed")
     os.makedirs(os.path.dirname(args.db), exist_ok=True)
     store = store_mod.Store(args.db)
+    registration = registration_mod.default_registration()
+    if isinstance(registration, registration_mod.NullRegistrationSource):
+        print("WARNING: no registration source configured (env"
+              " GATE_SIGNAL_REGISTRATION_FILE); incidents will be"
+              " recorded but UNDELIVERABLE (fix RB2)", file=sys.stderr)
     server = ThreadingHTTPServer(
         (args.host, args.port),
-        make_handler(store, required_checks, secret=secret))
+        make_handler(store, required_checks, registration, secret=secret))
     log.info("listening on %s:%s, db %s", args.host, args.port, args.db)
     server.serve_forever()
 
