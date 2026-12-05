@@ -48,7 +48,7 @@ def incident_id(repo_id, pr, sha, source, check_name, provider_id, run_id, attem
         provider_id, run_id, attempt)
 
 
-SCHEMA = """
+INCIDENTS_SQL = """
 CREATE TABLE IF NOT EXISTS incidents (
   id TEXT PRIMARY KEY,
   repo_id INTEGER NOT NULL,
@@ -75,7 +75,22 @@ CREATE TABLE IF NOT EXISTS incidents (
   stage TEXT NOT NULL DEFAULT 'send',
   next_action_due TEXT,
   superseded_by TEXT,
-  UNIQUE (repo_id, pr_number, head_sha, source_type, check_name, provider_id, run_id)
+  UNIQUE (repo_id, pr_number, head_sha, source_type, check_name, provider_id, run_id, attempt)
+)
+"""
+
+# Fix B10: pre-fix databases carry this dedupe key without `attempt`.
+_OLD_DEDUPE_COLS = ["repo_id", "pr_number", "head_sha", "source_type",
+                    "check_name", "provider_id", "run_id"]
+
+SCHEMA = INCIDENTS_SQL + ";" + """
+CREATE TABLE IF NOT EXISTS investigations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo_id INTEGER,
+  opened_at TEXT NOT NULL,
+  range_start TEXT,
+  range_end TEXT,
+  reason TEXT
 );
 CREATE TABLE IF NOT EXISTS deliveries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -117,9 +132,40 @@ _EDITABLE = {
 class Store:
     def __init__(self, path):
         self.path = str(path)
-        self.conn = sqlite3.connect(self.path)
+        # Fix M5 (store half): WAL + a real busy timeout so the
+        # webhook lane and the poller lane can share one file.
+        self.conn = sqlite3.connect(self.path, timeout=30)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.executescript(SCHEMA)
+        self.conn.commit()
+        self._migrate_attempt_unique()
+
+    def _migrate_attempt_unique(self):
+        """Fix B10 migration: rebuild `incidents` when its UNIQUE
+        dedupe index still lacks `attempt` (pre-fix databases)."""
+        indexes = self.conn.execute(
+            "PRAGMA index_list('incidents')").fetchall()
+        for index in indexes:
+            if not index["unique"]:
+                continue
+            cols = [row["name"] for row in self.conn.execute(
+                "PRAGMA index_info('%s')" % index["name"]).fetchall()]
+            if cols == _OLD_DEDUPE_COLS:
+                break
+        else:
+            return
+        cols = [row["name"] for row in self.conn.execute(
+            "PRAGMA table_info('incidents')").fetchall()]
+        collist = ", ".join(cols)
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.conn.execute("ALTER TABLE incidents RENAME TO incidents_old")
+        self.conn.execute(INCIDENTS_SQL)
+        self.conn.execute(
+            "INSERT INTO incidents (%s) SELECT %s FROM incidents_old"
+            % (collist, collist))
+        self.conn.execute("DROP TABLE incidents_old")
         self.conn.commit()
 
     def close(self):
@@ -144,8 +190,15 @@ class Store:
         run_id, attempt, app_id, conclusion, author, target_chat, url,
         red_at, detected_at. Returns (row, created). The same incident
         arriving via webhook, poll or replay yields exactly one row.
-        A newer red from the same provider lineage (same repo, PR, SHA,
-        source, check name and app) supersedes the older open incident.
+
+        Supersede (fixes B8, M17): only inside one lineage, keyed on
+        (repo, PR, SHA, source, check name, run_id). A later attempt
+        supersedes an earlier open attempt of the same run; for
+        check_run (attempt is always 0 and a re-run inside one suite
+        mints a new check_run id) a later red_at from the same app in
+        the same suite supersedes. An independent run (different
+        run_id) never supersedes, and a late-arriving older attempt is
+        born superseded when a later attempt is already open.
         """
         iid = inc.get("id") or incident_id(
             inc["repo_id"], inc["pr"], inc["sha"], inc["source"],
@@ -156,44 +209,80 @@ class Store:
         cur = self.conn.execute(
             "SELECT * FROM incidents WHERE repo_id = ? AND pr_number = ?"
             " AND head_sha = ? AND source_type = ? AND check_name = ?"
-            " AND provider_id = ? AND run_id = ?",
+            " AND provider_id = ? AND run_id = ? AND attempt = ?",
             (inc["repo_id"], inc["pr"], inc["sha"], inc["source"],
-             inc["check_name"], inc["provider_id"], inc["run_id"]))
+             inc["check_name"], inc["provider_id"], inc["run_id"],
+             inc["attempt"]))
         existing = self._row(cur.fetchone())
         if existing is not None:
             return existing, False
-        self.conn.execute(
-            "INSERT INTO incidents (id, repo_id, repo, pr_number, head_sha,"
-            " source_type, check_name, provider_id, run_id, attempt, app_id,"
-            " conclusion, author, target_chat, url, red_at, detected_at,"
-            " status, stage, next_action_due) VALUES"
-            " (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open',"
-            " 'send', ?)",
-            (iid, inc["repo_id"], inc.get("repo"), inc["pr"], inc["sha"],
-             inc["source"], inc["check_name"], inc["provider_id"],
-             inc["run_id"], inc["attempt"], inc.get("app_id"),
-             inc.get("conclusion"), inc.get("author"), inc.get("target_chat"),
-             inc.get("url"), inc.get("red_at"), inc.get("detected_at"),
-             inc.get("red_at")))
-        # Draft section 5: incident and first delivery row in one transaction.
-        self.conn.execute(
-            "INSERT INTO deliveries (incident_id, kind, at, detail)"
-            " VALUES (?, 'created', ?, NULL)", (iid, inc.get("detected_at")))
-        olds = self.conn.execute(
-            "SELECT id FROM incidents WHERE repo_id = ? AND pr_number = ?"
+        lineage = self.conn.execute(
+            "SELECT * FROM incidents WHERE repo_id = ? AND pr_number = ?"
             " AND head_sha = ? AND source_type = ? AND check_name = ?"
-            " AND app_id IS ? AND id != ? AND status IN ('open', 'acked')"
-            " AND red_at <= ?",
+            " AND run_id = ? AND status IN ('open', 'acked')",
             (inc["repo_id"], inc["pr"], inc["sha"], inc["source"],
-             inc["check_name"], inc.get("app_id"), iid, inc.get("red_at"))
-            ).fetchall()
-        for old in olds:
+             inc["check_name"], inc["run_id"])).fetchall()
+        born_superseded_by = None
+        supersede_ids = []
+        for old in lineage:
+            if self._later_in_lineage(inc, old):
+                supersede_ids.append(old["id"])
+            elif self._later_in_lineage(old, inc):
+                born_superseded_by = old["id"]
+        try:
             self.conn.execute(
-                "UPDATE incidents SET status = 'superseded',"
-                " superseded_by = ?, next_action_due = NULL WHERE id = ?",
-                (iid, old["id"]))
-        self.conn.commit()
+                "INSERT INTO incidents (id, repo_id, repo, pr_number,"
+                " head_sha, source_type, check_name, provider_id, run_id,"
+                " attempt, app_id, conclusion, author, target_chat, url,"
+                " red_at, detected_at, status, stage, next_action_due)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+                " ?, ?, 'send', ?)",
+                (iid, inc["repo_id"], inc.get("repo"), inc["pr"],
+                 inc["sha"], inc["source"], inc["check_name"],
+                 inc["provider_id"], inc["run_id"], inc["attempt"],
+                 inc.get("app_id"), inc.get("conclusion"),
+                 inc.get("author"), inc.get("target_chat"), inc.get("url"),
+                 inc.get("red_at"), inc.get("detected_at"),
+                 "superseded" if born_superseded_by else "open",
+                 None if born_superseded_by else inc.get("detected_at")))
+            # Draft section 5: incident and first delivery row in one
+            # transaction.
+            self.conn.execute(
+                "INSERT INTO deliveries (incident_id, kind, at, detail)"
+                " VALUES (?, 'created', ?, NULL)",
+                (iid, inc.get("detected_at")))
+            if born_superseded_by:
+                self.conn.execute(
+                    "UPDATE incidents SET superseded_by = ? WHERE id = ?",
+                    (born_superseded_by, iid))
+            for old_id in supersede_ids:
+                self.conn.execute(
+                    "UPDATE incidents SET status = 'superseded',"
+                    " superseded_by = ?, next_action_due = NULL"
+                    " WHERE id = ?", (iid, old_id))
+            self.conn.commit()
+        except sqlite3.IntegrityError:
+            # Fix M1: a concurrent lane inserted the same incident
+            # first; that is a duplicate, not an error.
+            self.conn.rollback()
+            existing = self.get_incident(iid)
+            if existing is not None:
+                return existing, False
+            raise
         return self.get_incident(iid), True
+
+    @staticmethod
+    def _later_in_lineage(new, old):
+        """True when event/row `new` supersedes row `old` inside one
+        lineage (same run_id is enforced by the caller's query)."""
+        if new["attempt"] != old["attempt"]:
+            return new["attempt"] > old["attempt"]
+        if new["source"] == "check_run" \
+                and new["provider_id"] != old["provider_id"] \
+                and new.get("app_id") is not None \
+                and new.get("app_id") == old["app_id"]:
+            return (new.get("red_at") or "") > (old["red_at"] or "")
+        return False
 
     def update_incident(self, iid, **fields):
         bad = set(fields) - _EDITABLE
@@ -254,12 +343,19 @@ class Store:
             (msg_ts, remind_due, iid))
         return done("accepted", "ok")
 
-    def mark_green(self, *, repo_id, pr, sha, check_name, green_at):
+    def mark_green(self, *, repo_id, pr, sha, check_name, green_at,
+                   source=None, run_id=None, attempt=None, app_id=None):
         """Close open incidents for a check that went green (draft section 5).
 
-        Returns the list of incidents closed. One that was never sent is
-        self_resolved; one that was sent is resolved and gets a queued
-        resolved_notice delivery row for the bridge leg.
+        Fix B2: the green must match the incident's full lineage
+        (source, run, attempt, app) — a green from another source,
+        another run or another app never closes this incident. For
+        check_run the provider id is per-instance (a re-run mints a
+        new one), so lineage there is the suite (run_id) plus the app.
+        Returns the list of incidents closed. One that was never sent
+        is self_resolved and queues a summary_notice row; one that was
+        sent is resolved and queues a resolved_notice row (fix M8:
+        the engine's delivery consumer emits both).
         """
         cur = self.conn.execute(
             "SELECT * FROM incidents WHERE repo_id = ? AND pr_number = ?"
@@ -268,19 +364,85 @@ class Store:
             (repo_id, pr, sha, check_name))
         closed = []
         for row in cur.fetchall():
+            if source is not None and row["source_type"] != source:
+                continue
+            if run_id is not None and row["run_id"] != run_id:
+                continue
+            if attempt is not None and row["attempt"] > attempt:
+                continue
+            if app_id is not None and row["app_id"] is not None \
+                    and row["app_id"] != app_id:
+                continue
+            if row["red_at"] and green_at < row["red_at"]:
+                continue  # a green predating its red closes nothing
             status = "resolved" if row["sent_at"] else "self_resolved"
             self.conn.execute(
                 "UPDATE incidents SET green_at = ?, status = ?,"
                 " next_action_due = NULL WHERE id = ?",
                 (green_at, status, row["id"]))
-            if row["sent_at"]:
-                self.conn.execute(
-                    "INSERT INTO deliveries (incident_id, kind, at, detail)"
-                    " VALUES (?, 'resolved_notice', ?, NULL)",
-                    (row["id"], green_at))
+            kind = "resolved_notice" if row["sent_at"] else "summary_notice"
+            self.conn.execute(
+                "INSERT INTO deliveries (incident_id, kind, at, detail)"
+                " VALUES (?, ?, ?, NULL)", (row["id"], kind, green_at))
             closed.append(self.get_incident(row["id"]))
         self.conn.commit()
         return closed
+
+    def delivery_exists(self, iid, kind):
+        cur = self.conn.execute(
+            "SELECT 1 FROM deliveries WHERE incident_id = ? AND kind = ?"
+            " LIMIT 1", (iid, kind))
+        return cur.fetchone() is not None
+
+    def pending_notices(self):
+        """Delivery rows queued by mark_green, not yet emitted (M8)."""
+        cur = self.conn.execute(
+            "SELECT * FROM deliveries WHERE kind IN"
+            " ('resolved_notice', 'summary_notice') AND detail IS NULL"
+            " ORDER BY id")
+        return [dict(r) for r in cur.fetchall()]
+
+    def mark_notice_emitted(self, delivery_id):
+        self.conn.execute(
+            "UPDATE deliveries SET detail = 'emitted' WHERE id = ?",
+            (delivery_id,))
+        self.conn.commit()
+
+    def record_takeover(self, iid, at, by=None):
+        """A real coordinator takeover (fix M15): an explicit event,
+        never stamped by the escalation clock and never an author ACK.
+        Stops the escalation ladder for this incident."""
+        inc = self.get_incident(iid)
+        if inc is None:
+            return None
+        self.conn.execute(
+            "UPDATE incidents SET takeover_at = ?, status = 'taken_over',"
+            " stage = 'done', next_action_due = NULL WHERE id = ?",
+            (at, iid))
+        self.conn.execute(
+            "INSERT INTO deliveries (incident_id, kind, at, detail)"
+            " VALUES (?, 'takeover', ?, ?)", (iid, at, by))
+        self.conn.commit()
+        return self.get_incident(iid)
+
+    def add_investigation(self, repo_id, opened_at, range_start,
+                          range_end, reason):
+        self.conn.execute(
+            "INSERT INTO investigations (repo_id, opened_at,"
+            " range_start, range_end, reason) VALUES (?, ?, ?, ?, ?)",
+            (repo_id, opened_at, range_start, range_end, reason))
+        self.conn.commit()
+
+    def list_investigations(self):
+        cur = self.conn.execute("SELECT * FROM investigations ORDER BY id")
+        return [dict(r) for r in cur.fetchall()]
+
+    def prune_rate_log(self, before_ts):
+        """Fix (minor): rate_log only feeds the 60-minute window;
+        prune rows older than the cutoff so it cannot grow forever."""
+        self.conn.execute("DELETE FROM rate_log WHERE at <= ?",
+                          (before_ts,))
+        self.conn.commit()
 
     def has_open_incident(self, repo_id, pr):
         cur = self.conn.execute(

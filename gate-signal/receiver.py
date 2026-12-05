@@ -127,10 +127,14 @@ def ingest(store, event, required_checks=None, registration=None, now=None):
     if outcome == "ignored":
         return {"status": "ignored"}
     if outcome == "green":
+        # Fix B2: pass the green event's own lineage; a green from a
+        # different source, run or app must not close this incident.
         closed = store.mark_green(
             repo_id=event["repo_id"], pr=event["pr"], sha=event["sha"],
             check_name=event["check_name"],
-            green_at=event.get("red_at") or now)
+            green_at=event.get("red_at") or now,
+            source=event["source"], run_id=event["run_id"],
+            attempt=event["attempt"], app_id=event.get("app_id"))
         return {"status": "green", "matched": len(closed)}
     if outcome != "red":
         log.warning("malformed event rejected: bad outcome %r", outcome)

@@ -65,6 +65,18 @@ def ingest_payload(store, payload, now=T0):
                                  REQUIRED, REGISTRATION, now=now)
 
 
+def make_event(**overrides):
+    event = {
+        "repo_id": REPO_ID, "repo": REPO, "pr": 1372, "sha": SHA,
+        "source": "suite", "check_name": "arch-guard", "provider_id": 42,
+        "run_id": 555, "attempt": 1, "app_id": None,
+        "conclusion": "failure", "outcome": "red", "red_at": T0,
+        "url": "https://github.com/%s/pull/1372" % REPO,
+    }
+    event.update(overrides)
+    return event
+
+
 class GateSignalTest(unittest.TestCase):
     def setUp(self):
         self.scratch = Path(__file__).resolve().parent / ".scratch"
@@ -344,12 +356,16 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(inc["status"], "self_resolved")
         self.assertIsNone(inc["next_action_due"])
 
-    def test_new_attempt_supersedes_same_provider_only(self):
+    def test_b8_check_run_rerun_supersede_rules(self):
+        # Fix B8 (supersedes the old same-provider test, whose second
+        # payload used a NEW suite: an independent run must NOT be
+        # superseded — that expectation was the B8 defect). A re-run
+        # inside the same suite by the same app supersedes; a new
+        # suite is an independent run and supersedes nothing.
         st = self.make_store()
         first = ingest_payload(st, check_run_payload())
         second = ingest_payload(st, check_run_payload(
-            id=90000000003, check_suite={"id": 90000000004},
-            completed_at=ts(120)), now=ts(120))
+            id=90000000003, completed_at=ts(120)), now=ts(120))
         self.assertEqual(second["status"], "created")
         old = st.get_incident(first["incident"]["id"])
         self.assertEqual(old["status"], "superseded")
@@ -361,6 +377,127 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(st.get_incident(second["incident"]["id"])["status"],
                          "open")
         self.assertEqual(st.count_incidents(), 3)
+
+    def test_b8_independent_runs_do_not_supersede(self):
+        st = self.make_store()
+        run_a = receiver.ingest(st, make_event(run_id=555, attempt=1),
+                                REQUIRED, REGISTRATION, now=T0)
+        run_b = receiver.ingest(
+            st, make_event(run_id=777, attempt=1, provider_id=43,
+                           red_at=ts(60)),
+            REQUIRED, REGISTRATION, now=ts(60))
+        self.assertEqual(run_a["status"], "created")
+        self.assertEqual(run_b["status"], "created")
+        self.assertEqual(st.get_incident(run_a["incident"]["id"])["status"],
+                         "open")
+        self.assertEqual(st.get_incident(run_b["incident"]["id"])["status"],
+                         "open")
+
+    def test_b10_new_attempt_new_incident(self):
+        # Fix B10: attempt is part of the identity; attempt 2 of the
+        # same run is a new incident and supersedes attempt 1.
+        st = self.make_store()
+        first = receiver.ingest(st, make_event(attempt=1),
+                                REQUIRED, REGISTRATION, now=T0)
+        dupe = receiver.ingest(st, make_event(attempt=1),
+                               REQUIRED, REGISTRATION, now=ts(10))
+        second = receiver.ingest(
+            st, make_event(attempt=2, provider_id=44, red_at=ts(120)),
+            REQUIRED, REGISTRATION, now=ts(120))
+        self.assertEqual(first["status"], "created")
+        self.assertEqual(dupe["status"], "duplicate")
+        self.assertEqual(second["status"], "created")
+        self.assertEqual(st.count_incidents(), 2)
+        old = st.get_incident(first["incident"]["id"])
+        self.assertEqual(old["status"], "superseded")
+        self.assertEqual(old["superseded_by"], second["incident"]["id"])
+
+    def test_m17_late_older_attempt_born_superseded(self):
+        # Fix M17: attempt 2 arrives first; attempt 1 arriving later
+        # is born superseded and never wakes anyone.
+        st = self.make_store()
+        second = receiver.ingest(
+            st, make_event(attempt=2, provider_id=44, red_at=ts(120)),
+            REQUIRED, REGISTRATION, now=ts(120))
+        first = receiver.ingest(st, make_event(attempt=1),
+                                 REQUIRED, REGISTRATION, now=ts(180))
+        self.assertEqual(second["status"], "created")
+        self.assertEqual(first["status"], "created")
+        late = st.get_incident(first["incident"]["id"])
+        self.assertEqual(late["status"], "superseded")
+        self.assertEqual(late["superseded_by"], second["incident"]["id"])
+        self.assertIsNone(late["next_action_due"])
+        self.assertEqual(st.get_incident(second["incident"]["id"])["status"],
+                         "open")
+
+    def test_b10_migration_old_schema(self):
+        # Fix B10 migration: a pre-fix DB (UNIQUE without attempt) is
+        # rebuilt on open and then accepts two attempts of one run.
+        import sqlite3
+        db = self.scratch / (self._testMethodName + "-old.db")
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE incidents ("
+            " id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, repo TEXT,"
+            " pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL,"
+            " source_type TEXT NOT NULL, check_name TEXT NOT NULL,"
+            " provider_id INTEGER NOT NULL, run_id INTEGER NOT NULL,"
+            " attempt INTEGER NOT NULL, app_id INTEGER, conclusion TEXT,"
+            " author TEXT, target_chat TEXT, url TEXT, red_at TEXT,"
+            " detected_at TEXT, sent_at TEXT, owner_ack_at TEXT,"
+            " takeover_at TEXT, green_at TEXT,"
+            " status TEXT NOT NULL DEFAULT 'open',"
+            " stage TEXT NOT NULL DEFAULT 'send', next_action_due TEXT,"
+            " superseded_by TEXT,"
+            " UNIQUE (repo_id, pr_number, head_sha, source_type,"
+            " check_name, provider_id, run_id))")
+        conn.commit()
+        conn.close()
+        st = Store(db)
+        self.stores.append(st)
+        first = receiver.ingest(st, make_event(attempt=1),
+                                REQUIRED, REGISTRATION, now=T0)
+        second = receiver.ingest(
+            st, make_event(attempt=2, provider_id=44, red_at=ts(60)),
+            REQUIRED, REGISTRATION, now=ts(60))
+        self.assertEqual(first["status"], "created")
+        self.assertEqual(second["status"], "created")
+        self.assertEqual(st.count_incidents(), 2)
+
+    def test_b2_green_matches_full_lineage(self):
+        # Fix B2: a green closes only its own lineage.
+        st = self.make_store()
+        red = receiver.ingest(st, make_event(
+            source="check_run", provider_id=90000000001, run_id=222,
+            attempt=0, app_id=123), REQUIRED, REGISTRATION, now=T0)
+        self.assertEqual(red["status"], "created")
+        iid = red["incident"]["id"]
+        # A status green with the same check name: different source.
+        outcome = receiver.ingest(st, make_event(
+            source="status", provider_id=777, run_id=0, attempt=0,
+            app_id=None, outcome="green", red_at=ts(300)),
+            REQUIRED, REGISTRATION, now=ts(300))
+        self.assertEqual(outcome["matched"], 0)
+        # A suite green from a different run.
+        outcome = receiver.ingest(st, make_event(
+            source="suite", provider_id=90000000009, run_id=999,
+            attempt=1, app_id=None, outcome="green", red_at=ts(300)),
+            REQUIRED, REGISTRATION, now=ts(300))
+        self.assertEqual(outcome["matched"], 0)
+        # A check_run green from a different app in the same suite.
+        outcome = receiver.ingest(st, make_event(
+            source="check_run", provider_id=90000000010, run_id=222,
+            attempt=0, app_id=999, outcome="green", red_at=ts(300)),
+            REQUIRED, REGISTRATION, now=ts(300))
+        self.assertEqual(outcome["matched"], 0)
+        self.assertEqual(st.get_incident(iid)["status"], "open")
+        # The matching green: same suite, same app, new check_run id.
+        outcome = receiver.ingest(st, make_event(
+            source="check_run", provider_id=90000000011, run_id=222,
+            attempt=0, app_id=123, outcome="green", red_at=ts(300)),
+            REQUIRED, REGISTRATION, now=ts(300))
+        self.assertEqual(outcome["matched"], 1)
+        self.assertEqual(st.get_incident(iid)["status"], "self_resolved")
 
     def test_malformed_and_not_required(self):
         st = self.make_store()
