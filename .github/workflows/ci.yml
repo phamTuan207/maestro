@@ -44,6 +44,13 @@ jobs:
           node --version
           node -e "const m = parseInt(process.versions.node.split('.')[0], 10); if (m < 22) { console.error('Node 22+ required, found ' + process.versions.node); process.exit(1); } console.log('Node OK: ' + process.versions.node);"
 
+      - name: Unit test — capability router (Python)
+        shell: bash
+        run: |
+          python3 --version
+          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet pyyaml
+          python3 -m unittest discover -s tests -p 'test_router.py' -v
+
       - name: Lint — no bash-4-only constructs; syntax-check all scripts
         shell: bash
         run: |
