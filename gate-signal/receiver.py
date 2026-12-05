@@ -33,6 +33,8 @@ import store as store_mod
 
 log = logging.getLogger("gate-signal.receiver")
 
+MAX_BODY = 1000000
+
 
 def webhook_secret(config_path=None):
     """Webhook HMAC secret (fix B5). Sources, in order: the
@@ -163,38 +165,64 @@ def ingest(store, event, required_checks=None, registration=None, now=None):
     return {"status": "created" if created else "duplicate", "incident": row}
 
 
+def _pr_numbers(prs):
+    """Fix M11/M16: validate pull_requests entries and return every
+    PR number (one event per PR), or None when an entry is malformed."""
+    numbers = []
+    for entry in prs or []:
+        if not isinstance(entry, dict) or entry.get("number") is None:
+            return None
+        numbers.append(entry["number"])
+    return numbers or [None]
+
+
 def payload_to_events(event_type, payload, pr_resolver=None):
     """Convert a GitHub webhook payload to normalized events.
 
-    Returns (events, error). One payload yields at most one event.
+    Returns (events, error). One event per PR in the payload
+    (fix M11). Malformed shapes return an error, never raise
+    (fix M16).
     """
-    repo = payload.get("repository") or {}
+    if not isinstance(payload, dict):
+        return [], "payload is not an object"
+    repo = payload.get("repository")
+    if not isinstance(repo, dict):
+        repo = {}
     repo_id = repo.get("id")
     repo_name = repo.get("full_name")
     if event_type == "check_run":
-        cr = payload.get("check_run") or {}
-        prs = cr.get("pull_requests") or []
-        suite = cr.get("check_suite") or {}
-        event = {
+        cr = payload.get("check_run")
+        if not isinstance(cr, dict):
+            return [], "missing check_run object"
+        numbers = _pr_numbers(cr.get("pull_requests"))
+        if numbers is None:
+            return [], "malformed pull_requests entry"
+        suite = cr.get("check_suite")
+        if not isinstance(suite, dict):
+            suite = {}
+        app = cr.get("app")
+        base = {
             "repo_id": repo_id, "repo": repo_name,
-            "pr": prs[0]["number"] if prs else None,
             "sha": cr.get("head_sha"), "source": "check_run",
             "check_name": cr.get("name"), "provider_id": cr.get("id"),
             "run_id": suite.get("id"), "attempt": 0,
-            "app_id": (cr.get("app") or {}).get("id"),
+            "app_id": app.get("id") if isinstance(app, dict) else None,
             "conclusion": cr.get("conclusion"),
             "outcome": _outcome_from_check(cr.get("status"),
                                            cr.get("conclusion")),
             "red_at": cr.get("completed_at") or cr.get("started_at"),
             "url": cr.get("html_url") or cr.get("details_url"),
         }
-        return [event], None
+        return [dict(base, pr=number) for number in numbers], None
     if event_type == "workflow_run":
-        wr = payload.get("workflow_run") or {}
-        prs = wr.get("pull_requests") or []
-        event = {
+        wr = payload.get("workflow_run")
+        if not isinstance(wr, dict):
+            return [], "missing workflow_run object"
+        numbers = _pr_numbers(wr.get("pull_requests"))
+        if numbers is None:
+            return [], "malformed pull_requests entry"
+        base = {
             "repo_id": repo_id, "repo": repo_name,
-            "pr": prs[0]["number"] if prs else None,
             "sha": wr.get("head_sha"), "source": "suite",
             "check_name": wr.get("name"),
             "provider_id": wr.get("check_suite_id"),
@@ -206,7 +234,7 @@ def payload_to_events(event_type, payload, pr_resolver=None):
                       or wr.get("created_at"),
             "url": wr.get("html_url"),
         }
-        return [event], None
+        return [dict(base, pr=number) for number in numbers], None
     if event_type == "status":
         pr = pr_resolver(payload) if pr_resolver else None
         state = payload.get("state")
@@ -237,7 +265,13 @@ def handle_event(store, event_type, payload, required_checks=None,
                for event in events]
     if not results:
         return {"status": "ignored"}
-    return results[0]
+    first = results[0]
+    for result in results[1:]:
+        if result["status"] == "created":
+            first = result
+            break
+    return {"status": first["status"], "incident": first.get("incident"),
+            "results": results}
 
 
 def make_handler(store, required_checks=None, registration=None,
@@ -247,10 +281,23 @@ def make_handler(store, required_checks=None, registration=None,
             if self.path not in ("/webhook", "/"):
                 self._reply(404, {"status": "not found"})
                 return
+            # Fix M16 (minor): a missing, negative or oversized
+            # Content-Length is a clean 400/413, never a hang or an
+            # unbounded read.
             try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = 0
+                length = int(self.headers.get("Content-Length"))
+            except (TypeError, ValueError):
+                self._reply(400, {"status": "malformed",
+                                  "reason": "bad content-length"})
+                return
+            if length < 0:
+                self._reply(400, {"status": "malformed",
+                                  "reason": "bad content-length"})
+                return
+            if length > MAX_BODY:
+                self._reply(413, {"status": "malformed",
+                                  "reason": "body too large"})
+                return
             body = self.rfile.read(length) if length else b""
             # Fix B5: authenticate before any parsing or ingest. No
             # secret configured means fail closed: refuse every
@@ -272,11 +319,17 @@ def make_handler(store, required_checks=None, registration=None,
                 return
             # One connection per request: sqlite3 connections are
             # thread-bound, and the store file is the shared state.
+            # Fix M1/M16: a store or ingest failure is a 500 response,
+            # never a dropped connection.
             req_store = store_mod.Store(store.path)
             try:
                 result = handle_event(
                     req_store, self.headers.get("X-GitHub-Event", ""),
                     payload, required_checks, registration, pr_resolver)
+            except Exception:
+                log.exception("webhook handling failed")
+                self._reply(500, {"status": "error"})
+                return
             finally:
                 req_store.close()
             # The store write already committed inside handle_event;

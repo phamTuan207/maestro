@@ -192,6 +192,82 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(refused, 503)
         self.assertEqual(st.count_incidents(), 1)
 
+    def _post_raw(self, server, body_text, event="check_run"):
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", server.server_address[1], timeout=10)
+        conn.request("POST", "/webhook", body_text,
+                     {"X-GitHub-Event": event,
+                      "Content-Type": "application/json",
+                      "X-Hub-Signature-256": sign(body_text)})
+        response = conn.getresponse()
+        response.read()
+        conn.close()
+        return response.status
+
+    def test_m16_malformed_payload_shapes(self):
+        # Fix M16: non-object payloads and malformed PR entries get
+        # a clean 400, never a crashed handler thread; oversized
+        # bodies get a 413.
+        st = self.make_store()
+        server = self._serve(receiver.make_handler(
+            st, REQUIRED, REGISTRATION, secret=SECRET))
+        try:
+            for body in ("[1,2]", "null", '"hello"', "42"):
+                with self.subTest(body=body):
+                    self.assertEqual(self._post_raw(server, body), 400)
+            bad_pr = check_run_payload(pull_requests=[{}])
+            self.assertEqual(self._post(server, bad_pr), 400)
+            big = json.dumps({"pad": "x" * (receiver.MAX_BODY + 1)})
+            self.assertEqual(self._post_raw(server, big), 413)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(st.count_incidents(), 0)
+
+    def test_m11_two_prs_two_incidents(self):
+        # Fix M11: one webhook payload naming two PRs yields one
+        # incident per PR, not just the first.
+        st = self.make_store()
+        payload = check_run_payload(
+            pull_requests=[{"number": 1372}, {"number": 1373}])
+        result = receiver.handle_event(st, "check_run", payload,
+                                       REQUIRED, REGISTRATION, now=T0)
+        self.assertEqual(result["status"], "created")
+        self.assertEqual(len(result["results"]), 2)
+        self.assertEqual(st.count_incidents(), 2)
+
+    def test_m1_concurrent_duplicate_ingest(self):
+        # Fix M1: concurrent duplicate ingest from separate
+        # connections yields exactly one row and no exceptions.
+        st = self.make_store()
+        db_path = st.path
+        events, _ = receiver.payload_to_events("check_run",
+                                               check_run_payload())
+        barrier = threading.Barrier(8)
+        outcomes = []
+        errors = []
+
+        def worker():
+            other = Store(db_path)
+            try:
+                barrier.wait(timeout=15)
+                result = receiver.ingest(other, dict(events[0]), REQUIRED,
+                                         REGISTRATION, now=T0)
+                outcomes.append(result["status"])
+            except Exception as exc:  # collected, asserted below
+                errors.append(exc)
+            finally:
+                other.close()
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        self.assertEqual(errors, [])
+        self.assertEqual(outcomes.count("created"), 1)
+        self.assertEqual(st.count_incidents(), 1)
+
     def test_durable_before_response_crash(self):
         db = self.scratch / (self._testMethodName + "-crash.db")
         st = Store(db)
