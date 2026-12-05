@@ -424,6 +424,225 @@ class GateSignalTest(unittest.TestCase):
         self.assertGreaterEqual(second["duplicates"], 1)
         self.assertEqual(st.count_incidents(), 1)
 
+    def test_b1_pulls_304_still_reconciles(self):
+        # Fix B1/M2: with the pulls list answering 304, the cycle
+        # still re-fetches the PR's checks: a new check-run red is
+        # created and a status green closes the earlier red.
+        st = self.make_store()
+        failure = {"id": 501, "context": "arch-guard", "state": "failure",
+                   "updated_at": T0, "target_url": "https://example.com/1"}
+        routes = repo_routes([pr_obj(1372)], statuses=[failure],
+                             pulls_etag="P1")
+        client = FakeClient(routes)
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        first = poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+        self.assertEqual(first["created"], 1)
+        cr = check_run_payload()["check_run"]
+        success = {"id": 502, "context": "arch-guard", "state": "success",
+                   "updated_at": ts(300), "target_url": "https://x/2"}
+        routes.update(repo_routes([pr_obj(1372)], crs=[cr],
+                                  statuses=[success], pulls_etag="P1"))
+        client.routes = routes
+        second = poller.poll_cycle(st, client, repos, ts(300),
+                                   REGISTRATION)
+        self.assertEqual(second["created"], 1)
+        self.assertEqual(second["greens"], 1)
+        self.assertEqual(st.count_incidents(), 2)
+
+    def test_b6_sha_cursor_not_advanced_on_failure(self):
+        # Fix B6: a failed observation leaves the SHA cursor alone,
+        # so the PR is retried next cycle instead of lost forever.
+        st = self.make_store()
+        routes = repo_routes([pr_obj(1372)])
+        cr_url = "%s/repos/%s/commits/%s/check-runs?per_page=100" \
+            % (API, REPO, SHA)
+        routes[cr_url] = (500, None, None)
+        client = FakeClient(routes)
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        first = poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+        self.assertEqual(first["created"], 0)
+        self.assertEqual(first["failed_prs"], 1)
+        sha_key = "pr_sha:%s:1372" % REPO_ID
+        self.assertIsNone(st.get_cursor(sha_key))
+        cr = check_run_payload()["check_run"]
+        routes[cr_url] = (200, {"check_runs": [cr]}, None)
+        second = poller.poll_cycle(st, client, repos, ts(300),
+                                   REGISTRATION)
+        self.assertEqual(second["created"], 1)
+        self.assertEqual(st.get_cursor(sha_key), SHA)
+
+    def test_b7_etag_persisted_after_ingest(self):
+        # Fix B7: if ingest crashes mid-cycle, the check-runs ETag
+        # is not persisted, so the red is re-fetched next cycle.
+        st = self.make_store()
+        cr = check_run_payload()["check_run"]
+        routes = repo_routes([pr_obj(1372)], crs=[cr], cr_etag="CR-ETAG")
+        client = FakeClient(routes)
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        cr_url = "%s/repos/%s/commits/%s/check-runs?per_page=100" \
+            % (API, REPO, SHA)
+        real_ingest = receiver.ingest
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("ingest crashed")
+
+        receiver.ingest = boom
+        try:
+            with self.assertRaises(RuntimeError):
+                poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+        finally:
+            receiver.ingest = real_ingest
+        self.assertIsNone(st.get_cursor("etag:" + cr_url))
+        second = poller.poll_cycle(st, client, repos, ts(300),
+                                   REGISTRATION)
+        self.assertEqual(second["created"], 1)
+        self.assertEqual(st.get_cursor("etag:" + cr_url), "CR-ETAG")
+
+    def test_b4_budget_projection_enforced_midcycle(self):
+        # Fix B4: the projection is re-checked per PR batch; once the
+        # charged count crosses the hard cap mid-cycle, non-open PRs
+        # are skipped while open-red PRs are still checked (M3).
+        st = self.make_store()
+        open_inc = receiver.ingest(st, make_event(pr=2003),
+                                   REQUIRED, REGISTRATION, now=T0)
+        self.assertEqual(open_inc["status"], "created")
+        self.fill_rate_log(st, 895)
+        routes = repo_routes([pr_obj(2001), pr_obj(2002), pr_obj(2003)])
+        client = ChargingFakeClient(routes, st)
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        summary = poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+        self.assertEqual(summary["budget"], "stop")
+        self.assertEqual(st.get_cursor("pr_sha:%s:2001" % REPO_ID), SHA)
+        self.assertIsNone(st.get_cursor("pr_sha:%s:2002" % REPO_ID))
+        self.assertEqual(st.get_cursor("pr_sha:%s:2003" % REPO_ID), SHA)
+
+    def test_ruling2_charged_counting_and_remaining_floor(self):
+        # Ruling 2026-12-06: GitHubClient charges only non-304
+        # responses and records X-RateLimit-Remaining; the guard
+        # hard-stops when remaining drops below the fleet floor.
+        import urllib.error
+        from unittest import mock
+
+        class Resp:
+            def __init__(self, payload, headers):
+                self.status = 200
+                self.headers = headers
+                self._body = json.dumps(payload).encode()
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        st = self.make_store()
+        client = poller.GitHubClient(st, "token")
+        resp = Resp({"ok": True}, {"X-RateLimit-Remaining": "4321",
+                                   "ETag": "e1"})
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            status, _, etag, _ = client.get("https://api.github.com/x")
+        self.assertEqual(status, 200)
+        self.assertEqual(etag, "e1")
+        self.assertEqual(st.count_requests_total(), 1)
+        self.assertEqual(st.get_cursor("ratelimit:remaining"), "4321")
+        error = urllib.error.HTTPError(
+            "https://api.github.com/x", 304, "Not Modified", {}, None)
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            status, _, _, _ = client.get("https://api.github.com/x",
+                                         etag="e1")
+        self.assertEqual(status, 304)
+        self.assertEqual(st.count_requests_total(), 1)
+        st.set_cursor("ratelimit:remaining", "400")
+        self.assertEqual(poller.budget_state(st, T0), "stop")
+
+    def test_m3_stop_mode_checks_open_red_only(self):
+        # Fix M3: at the hard cap the cycle degrades to open-red-only
+        # over the persisted PR list instead of going blind.
+        sha2 = "a" * 40
+        st = self.make_store()
+        routes = repo_routes([pr_obj(1372), pr_obj(2002, sha2)])
+        for key, data in (("check-runs?per_page=100", {"check_runs": []}),
+                          ("status", {"statuses": []})):
+            routes["%s/repos/%s/commits/%s/%s" % (API, REPO, sha2, key)] = \
+                (200, data, None)
+        routes["%s/repos/%s/actions/runs?head_sha=%s&per_page=100"
+               % (API, REPO, sha2)] = (200, {"workflow_runs": []}, None)
+        client = FakeClient(routes)
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        failure = {"id": 501, "context": "arch-guard", "state": "failure",
+                   "updated_at": T0, "target_url": "https://example.com/1"}
+        routes["%s/repos/%s/commits/%s/status" % (API, REPO, SHA)] = \
+            (200, {"statuses": [failure]}, None)
+        first = poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+        self.assertEqual(first["created"], 1)
+        self.fill_rate_log(st, 900)
+        client.fetched.clear()
+        second = poller.poll_cycle(st, client, repos, ts(300),
+                                   REGISTRATION)
+        self.assertEqual(second["budget"], "stop")
+        status1 = "%s/repos/%s/commits/%s/status" % (API, REPO, SHA)
+        status2 = "%s/repos/%s/commits/%s/status" % (API, REPO, sha2)
+        self.assertIn(status1, client.fetched)
+        self.assertNotIn(status2, client.fetched)
+
+    def test_m9_pagination_followed(self):
+        # Fix M9: Link pagination is followed on the pulls list.
+        st = self.make_store()
+        page2 = "%s/repos/%s/pulls?state=open&per_page=100&page=2" \
+            % (API, REPO)
+        routes = repo_routes([pr_obj(1372)])
+        pulls_url = "%s/repos/%s/pulls?state=open&per_page=100" \
+            % (API, REPO)
+        routes[pulls_url] = (200, [pr_obj(1372)], None,
+                             {"Link": '<%s>; rel="next"' % page2})
+        routes[page2] = (200, [pr_obj(2002)], None)
+        client = FakeClient(routes)
+        summary = poller.poll_cycle(
+            st, client, [{"id": REPO_ID, "full_name": REPO}], T0,
+            REGISTRATION)
+        self.assertIn(page2, client.fetched)
+        self.assertEqual(st.get_cursor("pr_sha:%s:1372" % REPO_ID), SHA)
+        self.assertEqual(st.get_cursor("pr_sha:%s:2002" % REPO_ID), SHA)
+
+    def test_m19_slow_cycle_opens_investigation(self):
+        # Fix M19: a cycle that cannot finish in 10 minutes opens an
+        # investigation with the missing hour range.
+        st = self.make_store()
+        client = FakeClient(repo_routes([pr_obj(1372)]))
+        summary = poller.poll_cycle(
+            st, client, [{"id": REPO_ID, "full_name": REPO}], T0,
+            REGISTRATION, clock=lambda: ts(700))
+        self.assertTrue(summary["investigation"])
+        investigations = st.list_investigations()
+        self.assertEqual(len(investigations), 1)
+        self.assertEqual(investigations[0]["range_start"], T0)
+        self.assertEqual(investigations[0]["range_end"], ts(700))
+
+    def test_m7_bridge_outbox_intake(self):
+        # Fix M7/B3 driver intake: ACK and receipt entries from the
+        # bridge outbox are applied once, durably.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(
+            json.dumps({"type": "receipt", "incident_id": inc["id"],
+                        "at": ts(10)}) + "\n" +
+            json.dumps({"type": "ack", "incident_id": inc["id"],
+                        "text": "ACK " + inc["id"],
+                        "chat_id": "momo-main", "sender_id": "momo",
+                        "sender_verified": True, "msg_ts": ts(42)}) + "\n",
+            encoding="utf-8")
+        result = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(result, {"acks": 1, "receipts": 1})
+        after = st.get_incident(inc["id"])
+        self.assertEqual(after["status"], "acked")
+        self.assertTrue(st.delivery_exists(inc["id"], "receipt"))
+        again = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(again, {"acks": 0, "receipts": 0})
+
     # -- green, supersede, malformed, requiredness ------------------------------
 
     def test_green_self_resolves_unsent_incident(self):
@@ -621,13 +840,61 @@ class GateSignalTest(unittest.TestCase):
 
 
 class FakeClient:
+    """Routes map URL -> (status, data, etag[, headers]). Called
+    with the route's own etag it answers 304, like GitHub."""
+
     def __init__(self, routes):
         self.routes = routes
         self.calls = 0
+        self.fetched = []
 
     def get(self, url, etag=None):
         self.calls += 1
-        return self.routes.get(url, (404, None, None))
+        self.fetched.append(url)
+        route = self.routes.get(url)
+        if route is None:
+            return 404, None, None, {}
+        headers = route[3] if len(route) > 3 else {}
+        if etag is not None and route[2] is not None \
+                and etag == route[2]:
+            return 304, None, etag, {}
+        return route[0], route[1], route[2], headers
+
+
+class ChargingFakeClient(FakeClient):
+    """Mimics GitHubClient's charged accounting (ruling 2026-12-06):
+    every non-304 response is charged to the store's rate_log."""
+
+    def __init__(self, routes, store):
+        super().__init__(routes)
+        self.store = store
+
+    def get(self, url, etag=None):
+        result = super().get(url, etag)
+        if result[0] != 304:
+            self.store.log_request()
+        return result
+
+
+def pr_obj(number, sha=SHA):
+    return {"number": number, "head": {"sha": sha},
+            "base": {"ref": "main"}, "updated_at": T0}
+
+
+def repo_routes(prs, crs=None, statuses=None, pulls_etag=None,
+                contexts=("arch-guard",), cr_etag=None, sha=SHA):
+    return {
+        "%s/repos/%s/pulls?state=open&per_page=100" % (API, REPO):
+            (200, prs, pulls_etag),
+        "%s/repos/%s/branches/main/protection/required_status_checks"
+        % (API, REPO): (200, {"contexts": list(contexts)}, None),
+        "%s/repos/%s/commits/%s/check-runs?per_page=100" % (API, REPO, sha):
+            (200, {"check_runs": crs or []}, cr_etag),
+        "%s/repos/%s/actions/runs?head_sha=%s&per_page=100"
+        % (API, REPO, sha): (200, {"workflow_runs": []}, None),
+        "%s/repos/%s/commits/%s/status" % (API, REPO, sha):
+            (200, {"statuses": statuses or []}, None),
+    }
 
 
 if __name__ == "__main__":

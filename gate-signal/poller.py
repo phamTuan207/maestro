@@ -2,25 +2,45 @@
 
 Polls the GitHub API over urllib and feeds the shared ingest() in
 receiver.py. A durable cursor in the store remembers each PR's last
-seen head SHA, required-check contexts and ETags, so reconciliation
-runs every cycle and on restart from where it stopped.
+seen head SHA, the last open-PR list, required-check contexts and
+ETags, so reconciliation runs every cycle and on restart from where
+it stopped.
 
-Budget guard: every API request is counted in the store's rate_log.
-Sliding 60-minute window: at 900 requests the relay hard-stops; when
-the count plus the projected batch would pass 800, the cycle is
-restricted to PRs with a new head SHA or an open red incident. Steady
-state is sized to the draft's ~420 requests/hour design point inside
-the 900/hour relay cap: check-runs and workflow runs are fetched only
-for changed or open-red PRs, everything else gets one combined-status
-call per cycle.
+Observation integrity (fix round 1, items 2/11): a pulls-list 304
+never skips a repo — the persisted PR list is reconciled anyway;
+check-runs, workflow runs and the combined status are re-fetched
+conditionally for every processed PR each cycle, so a 304 means
+"unchanged" and a 200 is ingested; the SHA cursor advances only
+after a PR's checks were successfully observed and ingested; ETags
+are persisted only after the ingest they belong to commits.
+
+Budget guard (coordinator ruling 2026-12-06): the guard counts
+CHARGED requests only, verified against X-RateLimit-Remaining from
+response headers — GitHub does not charge quota for 304s, so they
+are not counted. Sliding 60-minute window over charged requests:
+at 900 the relay hard-stops new work; when the count plus the
+projected batch cost would pass 800 the cycle is restricted; the
+projection is re-checked before every PR batch and enforced
+mid-cycle. In stop mode the cycle degrades to open-red-only
+checking, never to total blindness. The hard stop also fires when
+the last seen X-RateLimit-Remaining drops below the fleet floor
+(5000 total minus the 4500 fleet envelope). Per-cycle request and
+charged counts are persisted in the cursor.
+
+Single-writer discipline: main() takes an flock on <db>.lock, and
+the store runs WAL with a busy timeout. After each cycle the driver
+consumes the bridge outbox (ACKs and delivery receipts) and runs
+Engine.tick, so the escalation clock has a production caller
+(fix B3/M7).
 
 Token: GITHUB_TOKEN or GH_TOKEN from the environment, else
 `gh auth token`. poll_cycle takes any client object with
-get(url, etag=None) -> (status, data, etag) and a calls counter, so
-tests run against a fake client with no network.
+get(url, etag=None) -> (status, data, etag, headers) and a calls
+counter, so tests run against a fake client with no network.
 """
 
 import argparse
+import fcntl
 import json
 import os
 import subprocess
@@ -28,7 +48,9 @@ import time
 import urllib.error
 import urllib.request
 from datetime import timedelta
+from pathlib import Path
 
+import engine as engine_mod
 import receiver
 import store as store_mod
 
@@ -36,10 +58,21 @@ API = "https://api.github.com"
 HARD_CAP = 900
 SOFT_CAP = 800
 WINDOW_SECONDS = 3600
+GLOBAL_REMAINING_FLOOR = 500
+BATCH_PROJECTION = 3
+MAX_CYCLE_SECONDS = 600
 
 
 def budget_state(store, now, projected=0):
-    """'ok', 'restricted' or 'stop' for the sliding 60-minute window."""
+    """'ok', 'restricted' or 'stop' for the sliding 60-minute window
+    over charged requests (ruling 2026-12-06)."""
+    remaining = store.get_cursor("ratelimit:remaining")
+    if remaining is not None:
+        try:
+            if int(remaining) < GLOBAL_REMAINING_FLOOR:
+                return "stop"
+        except ValueError:
+            pass
     since = store_mod.fmt_ts(
         store_mod.parse_ts(now) - timedelta(seconds=WINDOW_SECONDS))
     count = store.count_requests_since(since)
@@ -73,7 +106,6 @@ class GitHubClient:
 
     def get(self, url, etag=None):
         self.calls += 1
-        self.store.log_request()
         request = urllib.request.Request(url, headers={
             "Accept": "application/vnd.github+json",
             "Authorization": "Bearer %s" % self.token,
@@ -83,14 +115,27 @@ class GitHubClient:
             request.add_header("If-None-Match", etag)
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
+                status = response.status
+                headers = response.headers
                 data = json.loads(response.read().decode("utf-8"))
-                return response.status, data, response.headers.get("ETag")
+                new_etag = headers.get("ETag")
         except urllib.error.HTTPError as error:
-            if error.code == 304:
-                return 304, None, etag
-            return error.code, None, None
+            status = error.code
+            headers = error.headers
+            data = None
+            new_etag = etag if status == 304 else None
         except urllib.error.URLError:
-            return 0, None, None
+            return 0, None, None, {}
+        # Ruling 2026-12-06: count charged requests only; the
+        # X-RateLimit-Remaining header is ground truth for the cap.
+        if headers is not None:
+            remaining = headers.get("X-RateLimit-Remaining")
+            if remaining is not None:
+                self.store.set_cursor("ratelimit:remaining",
+                                      str(remaining))
+        if status != 304:
+            self.store.log_request()
+        return status, data, new_etag, dict(headers or {})
 
 
 def check_run_event(repo, pr_number, cr):
@@ -148,7 +193,7 @@ def required_contexts(store, client, repo, base):
     cached = store.get_cursor(key)
     if cached is not None:
         return set(json.loads(cached))
-    status, data, _ = client.get(
+    status, data, _, _ = client.get(
         "%s/repos/%s/branches/%s/protection/required_status_checks"
         % (API, repo["full_name"], base))
     if status != 200 or not data:
@@ -158,60 +203,163 @@ def required_contexts(store, client, repo, base):
     return contexts
 
 
-def _get_with_etag(store, client, url):
-    key = "etag:%s" % url
-    status, data, etag = client.get(url, store.get_cursor(key))
-    if etag:
-        store.set_cursor(key, etag)
-    return status, data
+def _next_link(headers):
+    link = (headers or {}).get("Link") or ""
+    for part in link.split(","):
+        bits = [bit.strip() for bit in part.split(";")]
+        if len(bits) == 2 and bits[1] == 'rel="next"':
+            return bits[0].strip("<>")
+    return None
 
 
-def poll_cycle(store, client, repos, now, registration=None):
-    """One reconciliation cycle. repos: [{'id': int, 'full_name': str}]."""
+def _fetch_pages(store, client, url, list_key=None):
+    """Fetch a (possibly paginated) list endpoint.
+
+    Returns (ok, items, etags). items is None when the first page
+    answers 304 (unchanged). etags maps page URL to its new ETag and
+    is NOT persisted here — the caller persists after ingest commits
+    (fix B7). ok is False on any failed page (fix B6).
+    """
+    items = []
+    etags = {}
+    current = url
+    first = True
+    while current:
+        etag_in = store.get_cursor("etag:" + current) if first else None
+        status, data, etag, headers = client.get(current, etag_in)
+        if status == 304 and first:
+            return True, None, {}
+        if status != 200 or data is None:
+            return False, None, {}
+        if etag:
+            etags[current] = etag
+        page = data if list_key is None else data.get(list_key) or []
+        items.extend(page)
+        current = _next_link(headers)
+        first = False
+    return True, items, etags
+
+
+def _persist_etags(store, etags):
+    for url, etag in etags.items():
+        store.set_cursor("etag:" + url, etag)
+
+
+def _pr_view(pr):
+    return {"number": pr["number"], "sha": pr["head"]["sha"],
+            "base": pr["base"]["ref"], "updated_at": pr.get("updated_at")}
+
+
+def _fetch_pr_events(store, client, repo, pr):
+    """Conditionally fetch check-runs, workflow runs and the combined
+    status for one PR (fix M2). Returns (ok, events, pending_etags);
+    ok is False when any observation failed (fix B6)."""
+    full = repo["full_name"]
+    number = pr["number"]
+    sha = pr["sha"]
+    ok = True
+    events = []
+    pending = {}
+    good, crs, etags = _fetch_pages(
+        store, client, "%s/repos/%s/commits/%s/check-runs?per_page=100"
+        % (API, full, sha), "check_runs")
+    pending.update(etags)
+    if not good:
+        ok = False
+    elif crs is not None:
+        events += [check_run_event(repo, number, cr) for cr in crs]
+    good, wrs, etags = _fetch_pages(
+        store, client, "%s/repos/%s/actions/runs?head_sha=%s&per_page=100"
+        % (API, full, sha), "workflow_runs")
+    pending.update(etags)
+    if not good:
+        ok = False
+    elif wrs is not None:
+        events += [workflow_run_event(repo, number, wr) for wr in wrs]
+    url = "%s/repos/%s/commits/%s/status" % (API, full, sha)
+    status, data, etag, _ = client.get(url, store.get_cursor("etag:" + url))
+    if status == 200 and data:
+        if etag:
+            pending[url] = etag
+        events += [status_event(repo, number, sha, s)
+                   for s in data.get("statuses", [])]
+    elif status != 304:
+        ok = False
+    return ok, events, pending
+
+
+def poll_cycle(store, client, repos, now, registration=None, clock=None):
+    """One reconciliation cycle. repos: [{'id': int, 'full_name': str}].
+
+    clock, when given, is a zero-arg callable returning the cycle end
+    timestamp (tests use it to simulate a slow cycle, fix M19).
+    """
     now = store_mod.coerce_ts(now)
-    summary = {"budget": budget_state(store, now), "requests": 0,
-               "created": 0, "duplicates": 0, "greens": 0, "ignored": 0}
-    if summary["budget"] == "stop":
-        return summary
-    restricted = summary["budget"] == "restricted"
+    start_dt = store_mod.parse_ts(now)
+    summary = {"budget": budget_state(store, now, BATCH_PROJECTION),
+               "requests": 0, "charged": 0, "created": 0, "duplicates": 0,
+               "greens": 0, "ignored": 0, "failed_prs": 0,
+               "investigation": False}
     start_calls = client.calls
+    charged_before = store.count_requests_total()
     for repo in repos:
         full = repo["full_name"]
-        status, prs = _get_with_etag(
-            store, client, "%s/repos/%s/pulls?state=open&per_page=100"
-            % (API, full))
-        if status != 200 or not prs:
-            continue
-        for pr in prs:
+        repo_view = {"id": repo["id"], "full_name": full}
+        pulls_etags = {}
+        closed_etags = {}
+        if summary["budget"] == "stop":
+            # Stop mode spends nothing on list fetches; it degrades
+            # to open-red-only checking over the persisted PR list.
+            cached = store.get_cursor("prs:%s" % repo["id"])
+            views = json.loads(cached) if cached else []
+        else:
+            ok, prs, pulls_etags = _fetch_pages(
+                store, client, "%s/repos/%s/pulls?state=open&per_page=100"
+                % (API, full))
+            if ok and prs is not None:
+                views = [_pr_view(pr) for pr in prs]
+                store.set_cursor("prs:%s" % repo["id"], json.dumps(views))
+            else:
+                # Fix B1: a 304 (or a failed list fetch) never skips
+                # the repo; reconcile the persisted PR list instead.
+                cached = store.get_cursor("prs:%s" % repo["id"])
+                views = json.loads(cached) if cached else []
+            last_poll = store.get_cursor("last_poll:%s" % repo["id"])
+            ok_c, closed, closed_etags = _fetch_pages(
+                store, client,
+                "%s/repos/%s/pulls?state=closed&sort=updated"
+                "&direction=desc&per_page=100" % (API, full))
+            if ok_c and closed:
+                open_numbers = {view["number"] for view in views}
+                for pr in closed:
+                    view = _pr_view(pr)
+                    if view["number"] in open_numbers:
+                        continue
+                    if store.has_open_incident(repo["id"],
+                                                view["number"]) \
+                            or last_poll is None \
+                            or (view["updated_at"] or "") >= last_poll:
+                        views.append(view)
+        for pr in views:
             number = pr["number"]
-            sha = pr["head"]["sha"]
-            base = pr["base"]["ref"]
             sha_key = "pr_sha:%s:%s" % (repo["id"], number)
-            changed = store.get_cursor(sha_key) != sha
+            changed = store.get_cursor(sha_key) != pr["sha"]
             has_open = store.has_open_incident(repo["id"], number)
-            if restricted and not changed and not has_open:
+            # Fix B4: the projection is re-checked before every PR
+            # batch and enforced mid-cycle.
+            state = budget_state(store, now, BATCH_PROJECTION)
+            summary["budget"] = state
+            if state == "stop" and not has_open:
+                continue  # stop degrades to open-red-only (fix M3)
+            if state == "restricted" and not changed and not has_open:
                 continue
-            required = required_contexts(store, client, repo, base)
-            events = []
-            if changed or has_open:
-                status, data = _get_with_etag(
-                    store, client, "%s/repos/%s/commits/%s/check-runs"
-                    "?per_page=100" % (API, full, sha))
-                if status == 200 and data:
-                    events += [check_run_event(repo, number, cr)
-                               for cr in data.get("check_runs", [])]
-                status, data = _get_with_etag(
-                    store, client, "%s/repos/%s/actions/runs?head_sha=%s"
-                    "&per_page=100" % (API, full, sha))
-                if status == 200 and data:
-                    events += [workflow_run_event(repo, number, wr)
-                               for wr in data.get("workflow_runs", [])]
-            status, data = _get_with_etag(
-                store, client, "%s/repos/%s/commits/%s/status"
-                % (API, full, sha))
-            if status == 200 and data:
-                events += [status_event(repo, number, sha, s)
-                           for s in data.get("statuses", [])]
+            required = required_contexts(store, client, repo_view,
+                                          pr["base"])
+            good, events, pending = _fetch_pr_events(
+                store, client, repo_view, pr)
+            # Oldest first, so a green cannot be forgotten before its
+            # red inside one cycle (minor fix).
+            events.sort(key=lambda e: e.get("red_at") or "")
             for event in events:
                 result = receiver.ingest(store, event, required,
                                          registration, now)
@@ -223,9 +371,35 @@ def poll_cycle(store, client, repos, now, registration=None):
                     summary["greens"] += result.get("matched", 0)
                 else:
                     summary["ignored"] += 1
-            store.set_cursor(sha_key, sha)
+            if good:
+                # Fix B6/B7: cursors and ETags advance only after a
+                # successful observation + ingest of this PR.
+                store.set_cursor(sha_key, pr["sha"])
+                _persist_etags(store, pending)
+            else:
+                summary["failed_prs"] += 1
+        _persist_etags(store, pulls_etags)
+        _persist_etags(store, closed_etags)
         store.set_cursor("last_poll:%s" % repo["id"], now)
     summary["requests"] = client.calls - start_calls
+    summary["charged"] = store.count_requests_total() - charged_before
+    end_dt = store_mod.parse_ts(clock()) if clock else start_dt
+    for repo in repos:
+        store.set_cursor(
+            "last_cycle:%s" % repo["id"],
+            json.dumps({"at": now, "requests": summary["requests"],
+                        "charged": summary["charged"]}))
+    if (end_dt - start_dt).total_seconds() > MAX_CYCLE_SECONDS:
+        # Fix M19: an unfinished-in-10-minutes cycle opens an
+        # investigation carrying the missing hour range.
+        for repo in repos:
+            store.add_investigation(
+                repo["id"], store_mod.fmt_ts(end_dt), now,
+                store_mod.fmt_ts(end_dt),
+                "cycle exceeded %ds" % MAX_CYCLE_SECONDS)
+        summary["investigation"] = True
+    store.prune_rate_log(store_mod.fmt_ts(
+        start_dt - timedelta(seconds=2 * WINDOW_SECONDS)))
     return summary
 
 
@@ -238,6 +412,8 @@ def main():
                              " the 15s trial is a config change, not code)")
     parser.add_argument("--repo", action="append", required=True,
                         help="id=owner/name, repeatable")
+    parser.add_argument("--bridge-outbox", default=None,
+                        help="bridge outbox JSONL (default: next to the db)")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     token = get_token()
@@ -250,10 +426,26 @@ def main():
         repo_id, _, full = spec.partition("=")
         repos.append({"id": int(repo_id), "full_name": full})
     os.makedirs(os.path.dirname(args.db), exist_ok=True)
+    # Fix M5: single-writer discipline — one poller/driver process
+    # owns the store file; a second one refuses to start.
+    lock_handle = open(args.db + ".lock", "a+")
+    try:
+        fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another gate-signal poller holds %s.lock; exiting"
+              % args.db)
+        return 2
     store = store_mod.Store(args.db)
     client = GitHubClient(store, token)
+    eng = engine_mod.Engine(store)
+    outbox = args.bridge_outbox or str(
+        Path(args.db).parent / "bridge-outbox.jsonl")
     while True:
         summary = poll_cycle(store, client, repos, store_mod.now_ts())
+        # Fix B3/M7: the production driver — bridge intake, then the
+        # escalation tick, every cycle.
+        summary["intake"] = engine_mod.consume_bridge_outbox(store, outbox)
+        summary["tick_actions"] = len(eng.tick())
         print(json.dumps(summary))
         if args.once:
             return 0

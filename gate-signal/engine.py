@@ -51,6 +51,52 @@ def outbox_sender(db_path):
     return send
 
 
+def consume_bridge_outbox(store, path):
+    """Bridge intake (fix M7): read new lines of the bridge outbox
+    JSONL and apply them — ACK entries go through the five-condition
+    rule in Store.record_ack, receipt entries record that the bridge
+    confirms the message is visible (the resend stage re-reads
+    them). Progress is a durable cursor, so a restart never
+    re-applies an entry. Entry shapes:
+      {"type": "ack", "incident_id": ..., "text": ..., "chat_id": ...,
+       "sender_id": ..., "sender_verified": bool, "msg_ts": ...,
+       "reply_to": ...}
+      {"type": "receipt", "incident_id": ..., "at": ...}
+    """
+    result = {"acks": 0, "receipts": 0}
+    path = Path(path)
+    if not path.exists():
+        return result
+    lines = path.read_text(encoding="utf-8").splitlines()
+    seen = int(store.get_cursor("bridge_outbox_lines", "0") or 0)
+    for line in lines[seen:]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        iid = entry.get("incident_id")
+        if not iid:
+            continue
+        if entry.get("type") == "ack":
+            store.record_ack(
+                iid, text=entry.get("text") or "",
+                chat_id=entry.get("chat_id"),
+                sender_id=entry.get("sender_id"),
+                sender_verified=bool(entry.get("sender_verified")),
+                msg_ts=entry.get("msg_ts"),
+                replied_to_id=entry.get("reply_to"))
+            result["acks"] += 1
+        elif entry.get("type") == "receipt":
+            store.record_delivery(iid, "receipt",
+                                  entry.get("at") or store_mod.now_ts())
+            result["receipts"] += 1
+    store.set_cursor("bridge_outbox_lines", str(len(lines)))
+    return result
+
+
 class Engine:
     def __init__(self, store, sender=None):
         self.store = store

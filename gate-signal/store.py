@@ -539,3 +539,7 @@ class Store:
         cur = self.conn.execute(
             "SELECT COUNT(*) AS n FROM rate_log WHERE at > ?", (since_ts,))
         return cur.fetchone()["n"]
+
+    def count_requests_total(self):
+        cur = self.conn.execute("SELECT COUNT(*) AS n FROM rate_log")
+        return cur.fetchone()["n"]
