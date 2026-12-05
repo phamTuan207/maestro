@@ -260,12 +260,17 @@ class Store:
         existing = self._row(cur.fetchone())
         if existing is not None:
             return existing, False
-        lineage = self.conn.execute(
+        # Fix RB1 (round 2): lineage rows become plain dicts here.
+        # _later_in_lineage reads keys a sqlite3.Row does not have
+        # (it has source_type, not source, and no .get); passing the
+        # raw Row raised IndexError on a second provider's red and
+        # crash-looped the poller.
+        lineage = [dict(row) for row in self.conn.execute(
             "SELECT * FROM incidents WHERE repo_id = ? AND pr_number = ?"
             " AND head_sha = ? AND source_type = ? AND check_name = ?"
             " AND run_id = ? AND status IN ('open', 'acked')",
             (inc["repo_id"], inc["pr"], inc["sha"], inc["source"],
-             inc["check_name"], inc["run_id"])).fetchall()
+             inc["check_name"], inc["run_id"])).fetchall()]
         born_superseded_by = None
         supersede_ids = []
         for old in lineage:
@@ -318,10 +323,14 @@ class Store:
     @staticmethod
     def _later_in_lineage(new, old):
         """True when event/row `new` supersedes row `old` inside one
-        lineage (same run_id is enforced by the caller's query)."""
+        lineage (same run_id is enforced by the caller's query).
+
+        Fix RB1 (round 2): both arguments are plain dicts. The event
+        dict carries `source`, a stored row carries `source_type`;
+        either key is accepted, never a sqlite3.Row."""
         if new["attempt"] != old["attempt"]:
             return new["attempt"] > old["attempt"]
-        if new["source"] == "check_run" \
+        if (new.get("source_type") or new.get("source")) == "check_run" \
                 and new["provider_id"] != old["provider_id"] \
                 and new.get("app_id") is not None \
                 and new.get("app_id") == old["app_id"]:

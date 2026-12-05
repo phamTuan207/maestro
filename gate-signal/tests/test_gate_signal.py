@@ -683,6 +683,28 @@ class GateSignalTest(unittest.TestCase):
         self.assertIsNotNone(cached)
         self.assertEqual(json.loads(cached)[0]["number"], 1372)
 
+    def test_rb1_second_status_provider_no_crash(self):
+        # Round-2 RB1: two status reds for one context+SHA from
+        # different providers are two incidents (draft section 1);
+        # the second ingest used to raise IndexError inside
+        # _later_in_lineage (sqlite3.Row has no "source" key and no
+        # .get) and crash-loop the poller on every restart.
+        st = self.make_store()
+        first = receiver.ingest(st, make_event(
+            source="status", provider_id=111, run_id=0, attempt=0,
+            app_id=None), REQUIRED, REGISTRATION, now=T0)
+        second = receiver.ingest(st, make_event(
+            source="status", provider_id=222, run_id=0, attempt=0,
+            app_id=None, red_at=ts(60)), REQUIRED, REGISTRATION,
+            now=ts(60))
+        self.assertEqual(first["status"], "created")
+        self.assertEqual(second["status"], "created")
+        self.assertEqual(st.count_incidents(), 2)
+        self.assertEqual(st.get_incident(first["incident"]["id"])["status"],
+                         "open")
+        self.assertEqual(st.get_incident(second["incident"]["id"])["status"],
+                         "open")
+
     def test_b6_sha_cursor_not_advanced_on_failure(self):
         # Fix B6: a failed observation leaves the SHA cursor alone,
         # so the PR is retried next cycle instead of lost forever.
@@ -722,10 +744,14 @@ class GateSignalTest(unittest.TestCase):
 
         receiver.ingest = boom
         try:
-            with self.assertRaises(RuntimeError):
-                poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+            crashed = poller.poll_cycle(st, client, repos, T0, REGISTRATION)
         finally:
             receiver.ingest = real_ingest
+        # Round-2 RB1 changes this expectation: the per-PR guard now
+        # contains an ingest crash (the cycle completes and counts
+        # the PR failed) instead of propagating it. The B7 property
+        # itself is unchanged: the ETag is still not persisted.
+        self.assertEqual(crashed["failed_prs"], 1)
         self.assertIsNone(st.get_cursor("etag:" + cr_url))
         second = poller.poll_cycle(st, client, repos, ts(300),
                                    REGISTRATION)

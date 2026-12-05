@@ -42,6 +42,7 @@ counter, so tests run against a fake client with no network.
 import argparse
 import fcntl
 import json
+import logging
 import os
 import subprocess
 import time
@@ -53,6 +54,8 @@ from pathlib import Path
 import engine as engine_mod
 import receiver
 import store as store_mod
+
+log = logging.getLogger("gate-signal.poller")
 
 API = "https://api.github.com"
 HARD_CAP = 900
@@ -321,6 +324,50 @@ def _fetch_pr_events(store, client, repo, pr):
     return ok, events, pending
 
 
+def _process_pr(store, client, repo, repo_view, pr, now,
+                registration, summary):
+    """Observe and ingest one PR (fix RB1, round 2: called under
+    a per-PR guard in poll_cycle, so one bad PR or event can
+    never kill the cycle or crash-loop the poller)."""
+    number = pr["number"]
+    sha_key = "pr_sha:%s:%s" % (repo["id"], number)
+    changed = store.get_cursor(sha_key) != pr["sha"]
+    has_open = store.has_open_incident(repo["id"], number)
+    # Fix B4: the projection is re-checked before every PR
+    # batch and enforced mid-cycle.
+    state = budget_state(store, now, BATCH_PROJECTION)
+    summary["budget"] = state
+    if state == "stop" and not has_open:
+        return  # stop degrades to open-red-only (fix M3)
+    if state == "restricted" and not changed and not has_open:
+        return
+    required = required_checks_for(store, client, repo_view,
+                                   pr["base"], now)
+    good, events, pending = _fetch_pr_events(
+        store, client, repo_view, pr)
+    # Oldest first, so a green cannot be forgotten before its
+    # red inside one cycle (minor fix).
+    events.sort(key=lambda e: e.get("red_at") or "")
+    for event in events:
+        result = receiver.ingest(store, event, required,
+                                 registration, now)
+        if result["status"] == "created":
+            summary["created"] += 1
+        elif result["status"] == "duplicate":
+            summary["duplicates"] += 1
+        elif result["status"] == "green":
+            summary["greens"] += result.get("matched", 0)
+        else:
+            summary["ignored"] += 1
+    if good:
+        # Fix B6/B7: cursors and ETags advance only after a
+        # successful observation + ingest of this PR.
+        store.set_cursor(sha_key, pr["sha"])
+        _persist_etags(store, pending)
+    else:
+        summary["failed_prs"] += 1
+
+
 def poll_cycle(store, client, repos, now, registration=None, clock=None):
     """One reconciliation cycle. repos: [{'id': int, 'full_name': str}].
 
@@ -388,42 +435,12 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                             or (view["updated_at"] or "") >= last_poll:
                         views.append(view)
         for pr in views:
-            number = pr["number"]
-            sha_key = "pr_sha:%s:%s" % (repo["id"], number)
-            changed = store.get_cursor(sha_key) != pr["sha"]
-            has_open = store.has_open_incident(repo["id"], number)
-            # Fix B4: the projection is re-checked before every PR
-            # batch and enforced mid-cycle.
-            state = budget_state(store, now, BATCH_PROJECTION)
-            summary["budget"] = state
-            if state == "stop" and not has_open:
-                continue  # stop degrades to open-red-only (fix M3)
-            if state == "restricted" and not changed and not has_open:
-                continue
-            required = required_checks_for(store, client, repo_view,
-                                           pr["base"], now)
-            good, events, pending = _fetch_pr_events(
-                store, client, repo_view, pr)
-            # Oldest first, so a green cannot be forgotten before its
-            # red inside one cycle (minor fix).
-            events.sort(key=lambda e: e.get("red_at") or "")
-            for event in events:
-                result = receiver.ingest(store, event, required,
-                                         registration, now)
-                if result["status"] == "created":
-                    summary["created"] += 1
-                elif result["status"] == "duplicate":
-                    summary["duplicates"] += 1
-                elif result["status"] == "green":
-                    summary["greens"] += result.get("matched", 0)
-                else:
-                    summary["ignored"] += 1
-            if good:
-                # Fix B6/B7: cursors and ETags advance only after a
-                # successful observation + ingest of this PR.
-                store.set_cursor(sha_key, pr["sha"])
-                _persist_etags(store, pending)
-            else:
+            try:
+                _process_pr(store, client, repo, repo_view, pr, now,
+                            registration, summary)
+            except Exception:
+                log.exception("poll cycle: PR %s in %s failed,"
+                              " continuing", pr.get("number"), full)
                 summary["failed_prs"] += 1
         _persist_etags(store, pulls_etags)
         _persist_etags(store, closed_etags)
