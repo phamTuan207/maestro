@@ -661,6 +661,28 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(second["greens"], 1)
         self.assertEqual(st.count_incidents(), 2)
 
+    def test_b1_legacy_etag_without_persisted_list(self):
+        # Fix B1 follow-on, found by the fix-round live cycle: a
+        # pre-fix DB holds a pulls ETag but no persisted PR list, so
+        # a 304 would reconcile nothing forever. The cycle must make
+        # one unconditional fetch and restore the list.
+        st = self.make_store()
+        pulls_url = "%s/repos/%s/pulls?state=open&per_page=100" \
+            % (API, REPO)
+        st.set_cursor("etag:" + pulls_url, "P1")
+        failure = {"id": 501, "context": "arch-guard", "state": "failure",
+                   "updated_at": T0, "target_url": "https://example.com/1"}
+        routes = repo_routes([pr_obj(1372)], statuses=[failure],
+                             pulls_etag="P1")
+        client = FakeClient(routes)
+        summary = poller.poll_cycle(
+            st, client, [{"id": REPO_ID, "full_name": REPO}], T0,
+            REGISTRATION)
+        self.assertEqual(summary["created"], 1)
+        cached = st.get_cursor("prs:%s" % REPO_ID)
+        self.assertIsNotNone(cached)
+        self.assertEqual(json.loads(cached)[0]["number"], 1372)
+
     def test_b6_sha_cursor_not_advanced_on_failure(self):
         # Fix B6: a failed observation leaves the SHA cursor alone,
         # so the PR is retried next cycle instead of lost forever.

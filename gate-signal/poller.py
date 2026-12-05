@@ -244,7 +244,7 @@ def _next_link(headers):
     return None
 
 
-def _fetch_pages(store, client, url, list_key=None):
+def _fetch_pages(store, client, url, list_key=None, use_etag=True):
     """Fetch a (possibly paginated) list endpoint.
 
     Returns (ok, items, etags). items is None when the first page
@@ -257,7 +257,8 @@ def _fetch_pages(store, client, url, list_key=None):
     current = url
     first = True
     while current:
-        etag_in = store.get_cursor("etag:" + current) if first else None
+        etag_in = store.get_cursor("etag:" + current) \
+            if first and use_etag else None
         status, data, etag, headers = client.get(current, etag_in)
         if status == 304 and first:
             return True, None, {}
@@ -356,6 +357,20 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                 # the repo; reconcile the persisted PR list instead.
                 cached = store.get_cursor("prs:%s" % repo["id"])
                 views = json.loads(cached) if cached else []
+                if ok and prs is None and not views:
+                    # Legacy state (pre-fix databases): an ETag was
+                    # persisted but the PR list never was, so a 304
+                    # would reconcile nothing forever. One
+                    # unconditional fetch restores the list.
+                    ok2, prs2, etags2 = _fetch_pages(
+                        store, client,
+                        "%s/repos/%s/pulls?state=open&per_page=100"
+                        % (API, full), use_etag=False)
+                    if ok2 and prs2 is not None:
+                        views = [_pr_view(pr) for pr in prs2]
+                        store.set_cursor("prs:%s" % repo["id"],
+                                         json.dumps(views))
+                        pulls_etags.update(etags2)
             last_poll = store.get_cursor("last_poll:%s" % repo["id"])
             ok_c, closed, closed_etags = _fetch_pages(
                 store, client,
