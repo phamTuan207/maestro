@@ -407,7 +407,8 @@ class Store:
         return done("accepted", "ok")
 
     def mark_green(self, *, repo_id, pr, sha, check_name, green_at,
-                   source=None, run_id=None, attempt=None, app_id=None):
+                   source=None, run_id=None, attempt=None, app_id=None,
+                   provider_id=None):
         """Close open incidents for a check that went green (draft section 5).
 
         Fix B2: the green must match the incident's full lineage
@@ -415,6 +416,19 @@ class Store:
         another run or another app never closes this incident. For
         check_run the provider id is per-instance (a re-run mints a
         new one), so lineage there is the suite (run_id) plus the app.
+
+        Fix RB4 (round 2): for status the run_id and attempt are
+        always 0, so the provider id is the only lineage key — a
+        status green now matches provider_id exactly and can no
+        longer close every provider's incident for the same context.
+        Fix N4 (round 2): a green carrying a known app_id no longer
+        closes a row whose app_id is unknown. Attempt semantics
+        (round-2 N1, claim amended): a green closes its own attempt
+        and any OLDER open attempt in the lineage — the check passes
+        now, so the older incident is moot — never a later attempt.
+        Fix M-K (round 2): the close is one conditional UPDATE; the
+        notice row is queued only when this call actually flipped
+        the row, so concurrent greens cannot double-queue it.
         Returns the list of incidents closed. One that was never sent
         is self_resolved and queues a summary_notice row; one that was
         sent is resolved and queues a resolved_notice row (fix M8:
@@ -433,16 +447,22 @@ class Store:
                 continue
             if attempt is not None and row["attempt"] > attempt:
                 continue
-            if app_id is not None and row["app_id"] is not None \
-                    and row["app_id"] != app_id:
-                continue
+            if provider_id is not None \
+                    and row["source_type"] == "status" \
+                    and row["provider_id"] != provider_id:
+                continue  # fix RB4: another provider's green
+            if app_id is not None and row["app_id"] != app_id:
+                continue  # fix N4: unknown-app rows no longer match
             if row["red_at"] and green_at < row["red_at"]:
                 continue  # a green predating its red closes nothing
             status = "resolved" if row["sent_at"] else "self_resolved"
-            self.conn.execute(
+            cur = self.conn.execute(
                 "UPDATE incidents SET green_at = ?, status = ?,"
-                " next_action_due = NULL WHERE id = ?",
+                " next_action_due = NULL WHERE id = ?"
+                " AND status IN ('open', 'acked') AND green_at IS NULL",
                 (green_at, status, row["id"]))
+            if cur.rowcount != 1:
+                continue  # fix M-K: a concurrent green flipped it
             kind = "resolved_notice" if row["sent_at"] else "summary_notice"
             self.conn.execute(
                 "INSERT INTO deliveries (incident_id, kind, at, detail)"

@@ -650,7 +650,11 @@ class GateSignalTest(unittest.TestCase):
         first = poller.poll_cycle(st, client, repos, T0, REGISTRATION)
         self.assertEqual(first["created"], 1)
         cr = check_run_payload()["check_run"]
-        success = {"id": 502, "context": "arch-guard", "state": "success",
+        # Round-2 RB4 scenario note: a status green now closes only
+        # its own provider's incident, so the success post carries
+        # the red's provider id (501). The B1 property under test
+        # (a pulls 304 still reconciles the PR) is unchanged.
+        success = {"id": 501, "context": "arch-guard", "state": "success",
                    "updated_at": ts(300), "target_url": "https://x/2"}
         routes.update(repo_routes([pr_obj(1372)], crs=[cr],
                                   statuses=[success], pulls_etag="P1"))
@@ -1157,6 +1161,65 @@ class GateSignalTest(unittest.TestCase):
             attempt=0, app_id=123, outcome="green", red_at=ts(300)),
             REQUIRED, REGISTRATION, now=ts(300))
         self.assertEqual(outcome["matched"], 1)
+        self.assertEqual(st.get_incident(iid)["status"], "self_resolved")
+
+    def test_rb4_status_green_matches_provider(self):
+        # Round-2 RB4: a status green used to close EVERY provider's
+        # incident for the same context+SHA (run_id and attempt are
+        # always 0 for status, and mark_green never matched
+        # provider_id). Now it closes only its own provider's.
+        st = self.make_store()
+        red_a = receiver.ingest(st, make_event(
+            source="status", provider_id=111, run_id=0, attempt=0,
+            app_id=None), REQUIRED, REGISTRATION, now=T0)
+        red_b = receiver.ingest(st, make_event(
+            source="status", provider_id=222, run_id=0, attempt=0,
+            app_id=None, red_at=ts(60)), REQUIRED, REGISTRATION,
+            now=ts(60))
+        self.assertEqual(red_a["status"], "created")
+        self.assertEqual(red_b["status"], "created")
+        green = receiver.ingest(st, make_event(
+            source="status", provider_id=111, run_id=0, attempt=0,
+            app_id=None, outcome="green", red_at=ts(300)),
+            REQUIRED, REGISTRATION, now=ts(300))
+        self.assertEqual(green["matched"], 1)
+        self.assertEqual(st.get_incident(red_a["incident"]["id"])["status"],
+                         "self_resolved")
+        self.assertEqual(st.get_incident(red_b["incident"]["id"])["status"],
+                         "open")
+
+    def test_mk_concurrent_green_single_notice(self):
+        # Round-2 M-K: two concurrent greens of the same incident
+        # (separate connections, barrier-aligned) flip it exactly
+        # once and queue exactly one notice row.
+        st = self.make_store()
+        red = receiver.ingest(st, make_event(), REQUIRED, REGISTRATION,
+                              now=T0)
+        iid = red["incident"]["id"]
+        db_path = st.path
+        barrier = threading.Barrier(2)
+        closed_counts = []
+
+        def green():
+            other = Store(db_path)
+            try:
+                barrier.wait(timeout=10)
+                closed = other.mark_green(
+                    repo_id=REPO_ID, pr=1372, sha=SHA,
+                    check_name="arch-guard", green_at=ts(300),
+                    source="suite", run_id=555, attempt=1, app_id=None,
+                    provider_id=42)
+                closed_counts.append(len(closed))
+            finally:
+                other.close()
+
+        threads = [threading.Thread(target=green) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(sum(closed_counts), 1)
+        self.assertEqual(len(st.pending_notices()), 1)
         self.assertEqual(st.get_incident(iid)["status"], "self_resolved")
 
     def test_malformed_and_not_required(self):

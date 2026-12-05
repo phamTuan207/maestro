@@ -171,7 +171,8 @@ def ingest(store, event, required_checks=None, registration=None, now=None):
             check_name=event["check_name"],
             green_at=event.get("red_at") or now,
             source=event["source"], run_id=event["run_id"],
-            attempt=event["attempt"], app_id=event.get("app_id"))
+            attempt=event["attempt"], app_id=event.get("app_id"),
+            provider_id=event["provider_id"])
         return {"status": "green", "matched": len(closed)}
     if outcome != "red":
         log.warning("malformed event rejected: bad outcome %r", outcome)
