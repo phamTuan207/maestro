@@ -14,10 +14,13 @@ build sends nothing to any chat.
 """
 
 import json
+import logging
 from datetime import timedelta
 from pathlib import Path
 
 import store as store_mod
+
+log = logging.getLogger("gate-signal.engine")
 
 # Stage -> seconds after red_at at which the NEXT stage falls due.
 NEXT_DUE = {"send": 30, "resend": 60, "escalate": 120, "takeover": 300}
@@ -58,7 +61,13 @@ class Engine:
         now = store_mod.coerce_ts(now or store_mod.now_ts())
         actions = []
         for inc in self.store.due_incidents(now):
-            actions.extend(self._run_due(inc, now))
+            # Fix B9: per-incident isolation — one poisoned row must
+            # never abort the tick and starve every other incident.
+            try:
+                actions.extend(self._run_due(inc, now))
+            except Exception:
+                log.exception("tick: incident %s failed, continuing",
+                              inc.get("id"))
         return actions
 
     def _run_due(self, inc, now):

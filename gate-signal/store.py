@@ -21,8 +21,43 @@ def fmt_ts(dt):
     return dt.astimezone(timezone.utc).strftime(TS_FORMAT)
 
 
+def _parse_iso(text):
+    """Tolerant ISO-8601 parse (fix B9): fractional seconds and
+    numeric offsets accepted; naive values read as UTC. None when
+    unparseable."""
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(
+            text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        try:
+            dt = datetime.strptime(text, TS_FORMAT)
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def parse_ts(text):
-    return datetime.strptime(text, TS_FORMAT).replace(tzinfo=timezone.utc)
+    dt = _parse_iso(text)
+    if dt is None:
+        raise ValueError("bad timestamp: %r" % (text,))
+    return dt
+
+
+def normalize_ts(value):
+    """Canonical stored form (fix B9), or None when unparseable."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return fmt_ts(value)
+    dt = _parse_iso(value)
+    return fmt_ts(dt) if dt is not None else None
 
 
 def now_ts():
@@ -200,6 +235,14 @@ class Store:
         run_id) never supersedes, and a late-arriving older attempt is
         born superseded when a later attempt is already open.
         """
+        # Fix B9: timestamps are normalized at ingest; an
+        # unparseable one is rejected, never stored verbatim.
+        for field in ("red_at", "detected_at"):
+            if inc.get(field) is not None:
+                normalized = normalize_ts(inc[field])
+                if normalized is None:
+                    raise ValueError("bad %s: %r" % (field, inc[field]))
+                inc[field] = normalized
         iid = inc.get("id") or incident_id(
             inc["repo_id"], inc["pr"], inc["sha"], inc["source"],
             inc["check_name"], inc["provider_id"], inc["run_id"], inc["attempt"])
@@ -331,16 +374,26 @@ class Store:
         if not sender_verified or inc["author"] is None \
                 or sender_id != inc["author"]:
             return done("invalid", "sender is not the verified author")
+        # Fix (minor): timestamps compare as datetimes, never as
+        # strings; fractional/offset forms are normalized first, and
+        # a bad msg_ts is logged like every other attempt.
+        msg_ts = normalize_ts(msg_ts)
         if inc["sent_at"] is None or msg_ts is None \
-                or msg_ts <= inc["sent_at"]:
+                or parse_ts(msg_ts) <= parse_ts(inc["sent_at"]):
             return done("invalid", "ack not after sent_at")
         if inc["status"] != "open" or inc["green_at"] or inc["superseded_by"]:
             return done("late", "incident no longer open")
         remind_due = fmt_ts(parse_ts(msg_ts) + timedelta(seconds=600))
-        self.conn.execute(
+        # Fix (minor): first matching reply wins — the status flip is
+        # conditional, so a concurrent duplicate ACK loses the race.
+        cur = self.conn.execute(
             "UPDATE incidents SET owner_ack_at = ?, status = 'acked',"
-            " stage = 'remind', next_action_due = ? WHERE id = ?",
+            " stage = 'remind', next_action_due = ?"
+            " WHERE id = ? AND status = 'open'",
             (msg_ts, remind_due, iid))
+        if cur.rowcount != 1:
+            self.conn.rollback()
+            return done("late", "incident no longer open")
         return done("accepted", "ok")
 
     def mark_green(self, *, repo_id, pr, sha, check_name, green_at,

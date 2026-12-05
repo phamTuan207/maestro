@@ -262,6 +262,89 @@ class GateSignalTest(unittest.TestCase):
         self.assertFalse(accepted)
         self.assertEqual(reason, "incident no longer open")
 
+    def test_b9_fractional_red_at_normalized(self):
+        # Fix B9: fractional-seconds and offset red_at forms are
+        # accepted and stored canonically instead of poisoning tick.
+        st = self.make_store()
+        frac = receiver.ingest(
+            st, make_event(red_at="2026-12-05T13:38:00.500Z"),
+            REQUIRED, REGISTRATION, now=T0)
+        self.assertEqual(frac["status"], "created")
+        self.assertEqual(frac["incident"]["red_at"], T0)
+        offset = receiver.ingest(
+            st, make_event(provider_id=45, run_id=556,
+                           red_at="2026-12-05T20:38:00+07:00"),
+            REQUIRED, REGISTRATION, now=T0)
+        self.assertEqual(offset["status"], "created")
+        self.assertEqual(offset["incident"]["red_at"], T0)
+        bad = receiver.ingest(st, make_event(provider_id=46, run_id=557,
+                                             red_at="not-a-date"),
+                              REQUIRED, REGISTRATION, now=T0)
+        self.assertEqual(bad["status"], "malformed")
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        kinds = [a["kind"] for a in eng.tick(T0)]
+        self.assertEqual(kinds, ["send", "send"])
+
+    def test_b9_poisoned_row_does_not_starve_tick(self):
+        # Fix B9: a legacy row with an unparseable timestamp (written
+        # directly, bypassing ingest validation) cannot abort tick.
+        st = self.make_store()
+        good, _ = self.make_sent_incident(st)
+        st.conn.execute(
+            "INSERT INTO incidents (id, repo_id, pr_number, head_sha,"
+            " source_type, check_name, provider_id, run_id, attempt,"
+            " red_at, detected_at, status, stage, next_action_due)"
+            " VALUES ('gs-poisoned', ?, 1372, ?, 'suite', 'arch-guard',"
+            " 99, 999, 1, 'not-a-date', 'also-bad', 'open', 'send', ?)",
+            (REPO_ID, SHA, T0))
+        st.conn.commit()
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        actions = eng.tick(ts(30))
+        self.assertEqual([a["kind"] for a in actions], ["resend"])
+        self.assertEqual(actions[0]["incident_id"], good["id"])
+
+    def test_minor_ack_fractional_msg_ts(self):
+        # Fix (minor): an ACK 500ms after a later send is fresh; the
+        # old lexicographic compare rejected fractional msg_ts.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        accepted, reason = st.record_ack(
+            inc["id"], text="ACK " + inc["id"], chat_id="momo-main",
+            sender_id="momo", sender_verified=True,
+            msg_ts="2026-12-05T13:38:42.500Z")
+        self.assertTrue(accepted, reason)
+        self.assertEqual(st.get_incident(inc["id"])["owner_ack_at"], ts(42))
+
+    def test_minor_concurrent_ack_first_wins(self):
+        # Fix (minor): two concurrent valid ACKs — exactly one wins.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        db_path = st.path
+        results = []
+        barrier = threading.Barrier(2)
+
+        def ack():
+            other = Store(db_path)
+            try:
+                barrier.wait(timeout=10)
+                results.append(other.record_ack(
+                    inc["id"], text="ACK " + inc["id"],
+                    chat_id="momo-main", sender_id="momo",
+                    sender_verified=True, msg_ts=ts(42)))
+            finally:
+                other.close()
+
+        threads = [threading.Thread(target=ack) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        accepted = [r for r in results if r[0]]
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(accepted), 1)
+
     # -- escalation clock ---------------------------------------------------
 
     def test_escalation_clock_order(self):

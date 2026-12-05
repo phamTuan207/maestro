@@ -102,6 +102,14 @@ def validate_event(event):
             event[field] = int(event[field])
         except (TypeError, ValueError):
             return "non-integer field: %s" % field
+    # Fix B9: red_at is validated and normalized at ingest; a
+    # fractional-seconds or offset form is stored canonically, an
+    # unparseable one makes the event malformed.
+    if event.get("red_at") is not None:
+        normalized = store_mod.normalize_ts(event["red_at"])
+        if normalized is None:
+            return "bad red_at: %s" % event["red_at"]
+        event["red_at"] = normalized
     return None
 
 
