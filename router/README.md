@@ -31,7 +31,7 @@ card timestamps are `unknown`, never eligible.
   canonicalized and must exist in the policy scope registry.
 - Receipts: list of verifier records (agent, capability, scope, value,
   epoch, probe type and one-time probe id, verifier id, verified_at).
-  Newest receipt wins; a newer `false` revokes. A receipt is valid while
+  Newest receipt wins; a newest receipt whose result is not bool True blocks. A newer `false` revokes; any other non-True result blocks the same way. Same-timestamp ties are won by the not-True receipt. A receipt dated more than 60s in the future is missing, not a revocation. A receipt is valid while
   `verified_at <= now + 60s` and `now < verified_at + 24h`, in the current
   policy epoch. Missing evidence returns `needs_verification`, distinct
   from rejection.
@@ -80,12 +80,8 @@ re-checks size and hash. Oversize packages raise `inline_too_large`.
 ## Run the tests
 
 ```
-python3 -m unittest tests.test_router -v
+python3 -m unittest discover -s tests -p 'test_router.py' -v
 ```
-
-Requires PyYAML (`safe_load` only). If PyYAML is missing the router raises
-a clear error naming the dependency; it never falls back to a different
-parser with different semantics.
 
 ## Local install data
 
