@@ -21,14 +21,45 @@ Identity choices where the draft is silent (see PR notes):
 """
 
 import argparse
+import hashlib
+import hmac
 import json
 import logging
 import os
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import store as store_mod
 
 log = logging.getLogger("gate-signal.receiver")
+
+
+def webhook_secret(config_path=None):
+    """Webhook HMAC secret (fix B5). Sources, in order: the
+    GATE_SIGNAL_WEBHOOK_SECRET env var, or a laptop-local JSON config
+    file ({"webhook_secret": "..."}) named by GATE_SIGNAL_CONFIG or
+    --config. The secret never lives in git. Returns None when no
+    secret is configured; the handler then fails closed."""
+    secret = os.environ.get("GATE_SIGNAL_WEBHOOK_SECRET")
+    if secret:
+        return secret
+    path = config_path or os.environ.get("GATE_SIGNAL_CONFIG")
+    if path:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return json.load(handle).get("webhook_secret") or None
+        except (OSError, ValueError):
+            log.error("cannot read webhook config file %s", path)
+    return None
+
+
+def signature_ok(secret, body, header):
+    """Verify X-Hub-Signature-256 over the raw body (fix B5)."""
+    if not secret or not header or not header.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(
+        secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, header.strip())
 
 RED_CONCLUSIONS = {"failure", "timed_out", "action_required", "startup_failure"}
 
@@ -198,7 +229,7 @@ def handle_event(store, event_type, payload, required_checks=None,
 
 
 def make_handler(store, required_checks=None, registration=None,
-                 pr_resolver=None):
+                 pr_resolver=None, secret=None):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             if self.path not in ("/webhook", "/"):
@@ -209,6 +240,18 @@ def make_handler(store, required_checks=None, registration=None,
             except ValueError:
                 length = 0
             body = self.rfile.read(length) if length else b""
+            # Fix B5: authenticate before any parsing or ingest. No
+            # secret configured means fail closed: refuse every
+            # delivery (the poller lane still works). Unsigned or
+            # badly signed deliveries are rejected, never ingested.
+            if secret is None:
+                self._reply(503, {"status": "webhook secret not"
+                                         " configured"})
+                return
+            if not signature_ok(secret, body,
+                                self.headers.get("X-Hub-Signature-256")):
+                self._reply(401, {"status": "bad signature"})
+                return
             try:
                 payload = json.loads(body.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
@@ -248,14 +291,24 @@ def main():
         "~/workspace/gate-signal-relay/data/relay.db"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--config", default=None,
+                        help="laptop-local JSON config with webhook_secret")
     args = parser.parse_args()
     required = os.environ.get("GATE_SIGNAL_REQUIRED_CHECKS")
     required_checks = ({name.strip() for name in required.split(",")
                         if name.strip()} if required else None)
+    secret = webhook_secret(args.config)
+    if secret is None:
+        print("ERROR: no webhook secret configured (env"
+              " GATE_SIGNAL_WEBHOOK_SECRET or --config file); the"
+              " handler will refuse all webhook deliveries (fail"
+              " closed, fix B5)", file=sys.stderr)
+        log.error("no webhook secret configured; failing closed")
     os.makedirs(os.path.dirname(args.db), exist_ok=True)
     store = store_mod.Store(args.db)
     server = ThreadingHTTPServer(
-        (args.host, args.port), make_handler(store, required_checks))
+        (args.host, args.port),
+        make_handler(store, required_checks, secret=secret))
     log.info("listening on %s:%s, db %s", args.host, args.port, args.db)
     server.serve_forever()
 

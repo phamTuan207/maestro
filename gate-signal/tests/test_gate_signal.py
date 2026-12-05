@@ -5,6 +5,8 @@ next to this file (never /tmp) and are removed on teardown.
 Run: python3 -m unittest discover -s tests -p 'test_gate_signal.py' -v
 """
 
+import hashlib
+import hmac
 import http.client
 import json
 import shutil
@@ -30,6 +32,13 @@ T0 = "2026-12-05T13:38:00Z"
 REQUIRED = {"arch-guard"}
 REGISTRATION = {(REPO_ID, 1372): {"author": "momo", "target_chat": "momo-main"}}
 API = "https://api.github.com"
+SECRET = "test-webhook-secret"
+
+
+def sign(body_text, secret=SECRET):
+    return "sha256=" + hmac.new(secret.encode("utf-8"),
+                                body_text.encode("utf-8"),
+                                hashlib.sha256).hexdigest()
 
 
 def ts(seconds):
@@ -110,12 +119,17 @@ class GateSignalTest(unittest.TestCase):
         thread.start()
         return server
 
-    def _post(self, server, payload):
+    def _post(self, server, payload, secret=SECRET, signature=None):
+        body = json.dumps(payload)
+        headers = {"X-GitHub-Event": "check_run",
+                   "Content-Type": "application/json"}
+        if signature is not None:
+            headers["X-Hub-Signature-256"] = signature
+        elif secret is not None:
+            headers["X-Hub-Signature-256"] = sign(body, secret)
         conn = http.client.HTTPConnection(
             "127.0.0.1", server.server_address[1], timeout=10)
-        conn.request("POST", "/webhook", json.dumps(payload),
-                     {"X-GitHub-Event": "check_run",
-                      "Content-Type": "application/json"})
+        conn.request("POST", "/webhook", body, headers)
         response = conn.getresponse()
         response.read()
         conn.close()
@@ -123,8 +137,8 @@ class GateSignalTest(unittest.TestCase):
 
     def test_webhook_200_after_write(self):
         st = self.make_store()
-        server = self._serve(receiver.make_handler(st, REQUIRED,
-                                                   REGISTRATION))
+        server = self._serve(receiver.make_handler(
+            st, REQUIRED, REGISTRATION, secret=SECRET))
         try:
             code = self._post(server, check_run_payload())
         finally:
@@ -133,12 +147,46 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(st.count_incidents(), 1)
 
+    def test_b5_webhook_hmac_required(self):
+        # Fix B5: unsigned, badly signed and forged deliveries are
+        # rejected before ingest; no secret configured fails closed.
+        st = self.make_store()
+        server = self._serve(receiver.make_handler(
+            st, REQUIRED, REGISTRATION, secret=SECRET))
+        try:
+            unsigned = self._post(server, check_run_payload(),
+                                  secret=None)
+            forged = self._post(server, check_run_payload(),
+                                secret="attacker-secret")
+            wrong_body = self._post(
+                server, check_run_payload(id=90000000007),
+                signature=sign(json.dumps(check_run_payload())))
+            good = self._post(server, check_run_payload())
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(unsigned, 401)
+        self.assertEqual(forged, 401)
+        self.assertEqual(wrong_body, 401)
+        self.assertEqual(good, 200)
+        self.assertEqual(st.count_incidents(), 1)
+        closed = self._serve(receiver.make_handler(
+            st, REQUIRED, REGISTRATION, secret=None))
+        try:
+            refused = self._post(closed, check_run_payload())
+        finally:
+            closed.shutdown()
+            closed.server_close()
+        self.assertEqual(refused, 503)
+        self.assertEqual(st.count_incidents(), 1)
+
     def test_durable_before_response_crash(self):
         db = self.scratch / (self._testMethodName + "-crash.db")
         st = Store(db)
         self.stores.append(st)
 
-        class BoomHandler(receiver.make_handler(st, REQUIRED, REGISTRATION)):
+        class BoomHandler(receiver.make_handler(
+                st, REQUIRED, REGISTRATION, secret=SECRET)):
             def send_response(self, code, message=None):
                 raise RuntimeError("response step crashed")
 
