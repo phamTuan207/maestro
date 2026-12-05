@@ -73,8 +73,9 @@ def coerce_ts(value):
 
 def check_slug(name):
     """Draft section 1: lowercase, runs of non [a-z0-9] become one '-',
-    leading/trailing '-' stripped, truncated to 48 chars."""
-    return _NON_ALNUM.sub("-", name.lower()).strip("-")[:48]
+    leading/trailing '-' stripped, truncated to 48 chars. Minor fix:
+    the truncation itself can expose a trailing '-', strip it too."""
+    return _NON_ALNUM.sub("-", name.lower()).strip("-")[:48].rstrip("-")
 
 
 def incident_id(repo_id, pr, sha, source, check_name, provider_id, run_id, attempt):

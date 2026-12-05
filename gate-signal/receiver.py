@@ -106,11 +106,25 @@ def validate_event(event):
         return "bad source: %s" % event["source"]
     if not store_mod.SHA_RE.match(str(event["sha"])):
         return "bad sha: %s" % event["sha"]
+    # Minor fixes: an empty check name and non-integral, negative,
+    # boolean or SQLite-overflowing id fields are malformed, never
+    # silently coerced.
+    if not isinstance(event["check_name"], str) \
+            or not event["check_name"].strip():
+        return "empty check_name"
     for field in ("repo_id", "pr", "provider_id", "run_id", "attempt"):
-        try:
-            event[field] = int(event[field])
-        except (TypeError, ValueError):
+        value = event[field]
+        if isinstance(value, bool):
             return "non-integer field: %s" % field
+        try:
+            ivalue = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return "non-integer field: %s" % field
+        if isinstance(value, float) and value != ivalue:
+            return "non-integer field: %s" % field
+        if ivalue < 0 or ivalue > 2 ** 63 - 1:
+            return "out-of-range field: %s" % field
+        event[field] = ivalue
     # Fix B9: red_at is validated and normalized at ingest; a
     # fractional-seconds or offset form is stored canonically, an
     # unparseable one makes the event malformed.

@@ -9,10 +9,12 @@ import hashlib
 import hmac
 import http.client
 import json
+import os
 import shutil
 import sys
 import threading
 import unittest
+from unittest import mock
 from datetime import timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -79,8 +81,13 @@ def make_event(**overrides):
 
 class GateSignalTest(unittest.TestCase):
     def setUp(self):
-        self.scratch = Path(__file__).resolve().parent / ".scratch"
-        self.scratch.mkdir(exist_ok=True)
+        # Minor fix: scratch databases live OUTSIDE the repo tree
+        # (runtime area), so a test run can never dirty the worktree.
+        self.scratch = Path(os.environ.get(
+            "GATE_SIGNAL_TEST_SCRATCH",
+            os.path.expanduser(
+                "~/workspace/gate-signal-relay/test-scratch")))
+        self.scratch.mkdir(parents=True, exist_ok=True)
         self.stores = []
 
     def tearDown(self):
@@ -726,7 +733,6 @@ class GateSignalTest(unittest.TestCase):
         # responses and records X-RateLimit-Remaining; the guard
         # hard-stops when remaining drops below the fleet floor.
         import urllib.error
-        from unittest import mock
 
         class Resp:
             def __init__(self, payload, headers):
@@ -871,8 +877,6 @@ class GateSignalTest(unittest.TestCase):
         st2 = self.make_store("gate.db")
         routes[protection_url] = (404, None, None)
         client2 = FakeClient(routes)
-        import os
-        from unittest import mock
         with mock.patch.dict(os.environ,
                              {"GATE_SIGNAL_REQUIRED_CHECKS": "arch-guard"}):
             summary2 = poller.poll_cycle(
@@ -919,6 +923,35 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(green["matched"], 1)
         self.assertEqual(st.get_incident(red["incident"]["id"])["status"],
                          "self_resolved")
+
+    def test_minor_slug_and_event_validation(self):
+        # Minor batch: slug truncation never leaves a trailing '-';
+        # empty check names and bad integer shapes are malformed.
+        slug = store_mod.check_slug("x" * 47 + " y")
+        self.assertFalse(slug.endswith("-"))
+        self.assertEqual(len(slug), 47)
+        st = self.make_store()
+        for override in ({"check_name": ""}, {"check_name": "  "},
+                         {"pr": 1372.9}, {"pr": 2 ** 70}, {"pr": -1},
+                         {"pr": True}):
+            with self.subTest(override=override):
+                result = receiver.ingest(st, make_event(**override),
+                                         REQUIRED, REGISTRATION, now=T0)
+                self.assertEqual(result["status"], "malformed")
+        self.assertEqual(st.count_incidents(), 0)
+
+    def test_minor_green_predating_red_closes_nothing(self):
+        # Minor fix: a green earlier than its red is not a resolution.
+        st = self.make_store()
+        red = receiver.ingest(st, make_event(), REQUIRED, REGISTRATION,
+                              now=T0)
+        self.assertEqual(red["status"], "created")
+        green = receiver.ingest(
+            st, make_event(outcome="green", red_at=ts(-60)), REQUIRED,
+            REGISTRATION, now=ts(-60))
+        self.assertEqual(green["matched"], 0)
+        self.assertEqual(st.get_incident(red["incident"]["id"])["status"],
+                         "open")
 
     # -- green, supersede, malformed, requiredness ------------------------------
 
