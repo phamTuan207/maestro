@@ -20,3 +20,6 @@ __pycache__/
 # it to ~/.codex/hooks.json and removes the project copy.) Root-only:
 # the pattern must not match a .codex/ dir nested in a subproject.
 /.codex/
+
+# Generated test reports
+junit.xml

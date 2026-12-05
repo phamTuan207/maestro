@@ -23,8 +23,26 @@ token_budget_weekly: <number where the provider reports usage, else
 task_cap_weekly: <max tasks per week>
 saturation: 80% of budget/cap used, or 2+ queued tasks, or quota/429 in
   last hour (see WORKFLOW.md section 2)
+capabilities:
+  - name: can_read
+    scope: target/example
+    value: true
+    verified_at: "2026-01-01T00:00:00Z"
+    evidence_ref: "receipts/example-worker-read.json"
+    epoch: epoch-1
+limits:
+  max_inflight: 1
+  effort_points_per_24h: 48
 ---
 ```
+
+Capability notes:
+- Legacy `name` maps to `agent_id`; legacy `max_parallel` maps to
+  `limits.max_inflight`.
+- `capabilities` entries are claims for humans to read. The router trusts
+  only receipts from the local verifier (see `router/README.md`); a card
+  without receipts routes as unknown.
+- `limits` are advisory; actual caps come from coordinator policy.
 
 Body sections, in order:
 

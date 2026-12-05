@@ -1,0 +1,33 @@
+schema_version: 1
+task_id: task-demo-parser-patch
+revision: 1
+phase: implement
+objective: Fix parser handling for demo input and return a patch
+plan_ref: plan-demo-1
+depends_on: []
+inputs:
+  - in-1
+output:
+  kind: patch
+  base: main
+requires:
+  - return_patch
+routes:
+  - id: inline
+    delivery: inline_full
+    requires:
+      - inline_receive
+  - id: workspace
+    delivery: workspace_read
+    requires:
+      - machine_access@target/demo
+      - can_read@target/demo
+difficulty: 2
+estimated_minutes: 30
+budget:
+  max_tokens: 1000
+  max_cost_usd: 100.0
+deadline: 2026-12-04T12:00:00Z
+acceptance:
+  - check-1
+on_no_match: queue_until_deadline

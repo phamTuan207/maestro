@@ -1,0 +1,24 @@
+current_epoch: epoch-1
+scope_registry:
+  - session
+  - target/demo
+  - target/other
+machine_access_allowed:
+  - shell
+  - ssh
+model_tiers:
+  example-model-high: high
+  example-model-mid: mid
+  example-model-weak: weak
+model_prices:
+  example-model-high: 0.01
+  example-model-mid: 0.002
+  example-model-weak: 0.0005
+caps:
+  effort_points_per_24h: 48
+  max_inflight: 1
+soft_threshold: 0.8
+max_inline_files: 10
+max_inline_total_bytes: 100000
+max_inline_encoded_bytes: 150000
+acceptance_reserve_fraction: 0.2

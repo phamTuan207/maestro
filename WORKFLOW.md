@@ -115,6 +115,16 @@ the decision log. Where usage is not reported by a provider, the task cap
 and wall-time budget are the binding numbers; token figures for those
 lanes are recorded as Unknown, never estimated into the budget check.
 
+### Match the work before dispatch
+
+- **Capabilities and receipts:** Contracts declare required capabilities per route (`name@scope`) along with a delivery mode. The router checks verified receipts, not self-reported card claims.
+- **Verification rules:** Only the local verifier writes receipts. Receipts expire after 24h or on an epoch change. Missing evidence means verify first, never assume.
+- **Delivery modes:** Agents without machine access receive full input inline (logical name, byte size, sha256, encoding, content) and return results the same way. Live machine work goes only to agents with verified machine capabilities.
+- **Quality by phase:** Strong models plan, spec, review, and grade; cheaper capable models execute detailed plans; weak models get light repetitive work only. Model assignment is explicit per dispatch, never inherited.
+- **Load by effort points:** Effort points are `difficulty x ceil(minutes/15)`. Agents have equal caps with an 80 percent soft threshold and a 100 percent hard cap. Caps come from coordinator policy, never from agent cards.
+- **Honesty note:** Routing checks are not enforcement until the dispatch path calls the router. `would_reserve` is a simulation; transactional reserve storage is a later step.
+- **Local config boundary:** Real rosters, receipts, and machine mappings live in local install config outside the repo. The repo ships schemas and fake examples only.
+
 ## 3. Council and debate protocol (summary)
 
 Convene only for contested, irreversible, or Tier A decisions, or an

@@ -139,3 +139,35 @@ Freeze:
   Contract hash: <hash>
   Revision:      1
 ```
+
+## Routing (machine-checked)
+
+The router reads a fenced `yaml` block from the task contract to match
+required capabilities, delivery modes, and effort budgets against verified
+agent receipts before dispatch. The block below shows the routing fields
+with a fake example; see `router/README.md` for the full schema.
+
+```yaml
+schema_version: 1
+task_id: example-task
+revision: 1
+phase: implement
+objective: "Handle blank lines per the spec in the input package."
+requires: [skill.code_heavy, return_patch]
+routes:
+  - id: inline
+    delivery: inline_full
+    requires: [inline_receive]
+  - id: workspace
+    delivery: workspace_read
+    requires: [machine_access@target/demo, can_read@target/demo]
+difficulty: 4
+estimated_minutes: 45
+budget: {max_tokens: 24000, max_cost_usd: 1.00, max_attempts: 2}
+deadline: "2027-01-01T10:00:00Z"
+acceptance: [diff_applies_to_base, covers_spec_cases]
+on_no_match: queue_until_deadline
+data_class: standard
+exclude_agent_ids: []
+exclude_families: []
+```
