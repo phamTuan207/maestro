@@ -1848,6 +1848,50 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(st.list_pending_receipts(), [])
         self.assertEqual(st.list_pending_acks(), [])
 
+    def test_s2r93_pending_ack_expires_at_exact_bound(self):
+        # Round-9 S2-R9-3 (MINOR): the receipt side's expiry
+        # pin was tightened to the exact boundary in round 8
+        # (test_s2r72_pending_receipt_expires_uncounted), but
+        # no equivalent pin existed for pending ACKs - Seat 2
+        # verified the behaviour by probe only. Mirrored here:
+        # the creating pass is the first counted pass, so the
+        # ACK is still pending after 20 consume passes in
+        # total and is dropped at the 21st, when its pass
+        # count exceeds PENDING_ACK_MAX_PASSES - uncounted at
+        # every step (no ack, no rejection ever lands in a
+        # pass summary), and the incident stays open.
+        st = self.make_store()
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 REGISTRATION, now=T0)
+        iid = result["incident"]["id"]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "ack", "incident_id": iid,
+             "text": "ACK " + iid, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)}) + "\n", encoding="utf-8")
+        first = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(first, {"acks": 0, "receipts": 0,
+                                 "acks_rejected": 0})
+        self.assertEqual(len(st.list_pending_acks()), 1)
+        totals = {"acks": 0, "receipts": 0, "acks_rejected": 0}
+        for _ in range(engine_mod.PENDING_ACK_MAX_PASSES - 1):
+            result = engine_mod.consume_bridge_outbox(
+                st, outbox)
+            for key in totals:
+                totals[key] += result[key]
+        # 20 consume passes in total: still pending, uncounted.
+        self.assertEqual(totals, {"acks": 0, "receipts": 0,
+                                  "acks_rejected": 0})
+        self.assertEqual(len(st.list_pending_acks()), 1)
+        # The 21st pass drops it, still uncounted.
+        result = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(result, {"acks": 0, "receipts": 0,
+                                  "acks_rejected": 0})
+        self.assertEqual(st.list_pending_acks(), [])
+        self.assertEqual(st.get_incident(iid)["status"], "open")
+        self.assertIsNone(st.get_incident(iid)["owner_ack_at"])
+
     def test_r7m3_replayed_receipt_not_recounted(self):
         # Round-7 R7-m3 (MINOR): a re-judge rollback sets the
         # cursor BEFORE the receipt line, so the next pass
