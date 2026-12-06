@@ -149,8 +149,16 @@ def _reresolve_registration(store, registration, iid):
     ACK intake (below) and Engine tick: a late-appearing
     registration heals the incident, and a reassignment revokes
     the former author's ACK power, because record_ack compares
-    against the refreshed row."""
-    if registration is None:
+    against the refreshed row.
+
+    The null source is exempt: it means "no registration system
+    is configured in this process", not "this PR is registered
+    to nobody" - re-resolving against it would strip every
+    stored registration and make deliverable incidents
+    undeliverable. A real source (file, mapping) returning
+    (None, None) DOES revoke: the PR is no longer registered."""
+    if registration is None or isinstance(
+            registration, registration_mod.NullRegistrationSource):
         return
     inc = store.get_incident(iid)
     if inc is None or inc["status"] not in ("open", "acked"):
@@ -572,19 +580,28 @@ def main():
     outbox = args.bridge_outbox or str(
         Path(args.db).parent / "bridge-outbox.jsonl")
     while True:
-        # Fix M-B: one bad cycle step never kills the driver.
+        # Fix M7 (round 3): intake and tick are contained
+        # SEPARATELY - they used to share one try, so one bad
+        # intake step (e.g. the outbox path is a directory) skipped
+        # the tick entirely, unlike poller.main. A failure in
+        # either is reported in the --once exit code, never hidden.
+        failed = False
         try:
             intake = consume_bridge_outbox(store, outbox,
                                            registration)
+        except Exception:
+            log.exception("bridge intake failed, continuing")
+            intake = {"acks": 0, "receipts": 0}
+            failed = True
+        try:
             actions = eng.tick()
             print(json.dumps({"intake": intake,
                               "actions": len(actions)}))
         except Exception:
-            log.exception("engine driver cycle failed, continuing")
-            if args.once:
-                return 1
+            log.exception("escalation tick failed, continuing")
+            failed = True
         if args.once:
-            return 0
+            return 1 if failed else 0
         time.sleep(args.interval)
 
 

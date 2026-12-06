@@ -733,23 +733,36 @@ def main():
                                  store_mod.now_ts(), registration)
         except Exception:
             log.exception("poll cycle failed, driver continuing")
+        # Fix M6 (round 3): intake + tick run even when the poll
+        # failed. They used to sit inside `if summary is not None`,
+        # so every failed cycle skipped the tick - and the tick
+        # needs no network. During an outage that stalled the
+        # escalation ladder and delayed outbox ACKs a full interval
+        # past the 60s bar.
+        intake_failed = False
+        try:
+            intake = engine_mod.consume_bridge_outbox(
+                store, outbox, registration)
+        except Exception:
+            log.exception("bridge intake failed, continuing")
+            intake = {"acks": 0, "receipts": 0}
+            intake_failed = True
+        try:
+            tick_actions = len(eng.tick())
+        except Exception:
+            log.exception("escalation tick failed, continuing")
+            tick_actions = 0
         if summary is not None:
-            # Fix B3/M7: the production driver - bridge intake,
-            # then the escalation tick, every cycle.
-            try:
-                summary["intake"] = engine_mod.consume_bridge_outbox(
-                    store, outbox, registration)
-            except Exception:
-                log.exception("bridge intake failed, continuing")
-                summary["intake"] = {"acks": 0, "receipts": 0}
-            try:
-                summary["tick_actions"] = len(eng.tick())
-            except Exception:
-                log.exception("escalation tick failed, continuing")
-                summary["tick_actions"] = 0
+            summary["intake"] = intake
+            summary["tick_actions"] = tick_actions
             print(json.dumps(summary))
         if args.once:
-            return 0 if summary is not None else 1
+            # Round-3 minor: an intake failure is a failure - the
+            # old code defaulted the intake summary and returned 0
+            # while ACK intake was broken, so a supervisor saw
+            # success.
+            return 0 if summary is not None and not intake_failed \
+                else 1
         time.sleep(args.interval)
 
 

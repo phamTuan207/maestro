@@ -948,9 +948,15 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(rc, 3)
 
     def test_mb_poller_main_survives_cycle_failure(self):
-        # Round-2 M-B: a client that raises on every call kills the
-        # cycle, not the driver: main logs it and exits 1 on --once
-        # instead of propagating.
+        # Round-2 M-B: a client that raises on every call must not
+        # kill the driver. EXPECTATION CHANGED in round 3 (named):
+        # the old test expected exit 1 because the raising client
+        # propagated out of poll_cycle; with list-level containment
+        # (round-3 minor fix) the cycle now COMPLETES in degraded
+        # form - list fetches fall back to the persisted PR list -
+        # so --once exits 0, the failure is in the logs and the
+        # summary's request counts, and the driver lives on. The
+        # M-B property (no propagation, no death) is unchanged.
         class RaisingClient:
             calls = 0
 
@@ -966,7 +972,90 @@ class GateSignalTest(unittest.TestCase):
                                   lambda store, token: RaisingClient()), \
                 mock.patch.object(sys, "argv", argv):
             rc = poller.main()
+        self.assertEqual(rc, 0)
+
+    def test_m6_poll_failure_still_ticks(self):
+        # Round-3 M6: intake + tick used to live inside
+        # `if summary is not None`, so a poll_cycle that raised
+        # skipped the tick for that cycle even though the tick
+        # needs no network - during an outage the ladder stalled
+        # and outbox ACKs waited a full interval. Now the tick
+        # runs even with summary None; the exit code still
+        # reports the failed cycle.
+        db = self.scratch / "poller-m6.db"
+        st = Store(db)
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 REGISTRATION, now=T0)
+        iid = result["incident"]["id"]
+        st.close()
+        argv = ["poller.py", "--db", str(db), "--repo",
+                "%d=%s" % (REPO_ID, REPO), "--once"]
+        with mock.patch.dict(os.environ,
+                             {"GITHUB_TOKEN": "test-token"}), \
+                mock.patch.object(poller, "poll_cycle",
+                                  side_effect=RuntimeError(
+                                      "cycle exploded")), \
+                mock.patch.object(sys, "argv", argv):
+            rc = poller.main()
         self.assertEqual(rc, 1)
+        st2 = Store(db)
+        self.stores.append(st2)
+        self.assertIsNotNone(st2.get_incident(iid)["sent_at"])
+        outbox = Path(db).parent / "outbox.jsonl"
+        self.assertIn(iid, outbox.read_text(encoding="utf-8"))
+
+    def test_m6_degraded_cycle_still_ticks(self):
+        # Round-3 M6 + list containment: with the network fully
+        # down the cycle completes degraded (rc 0) and the tick
+        # still sends due incidents - the driver never stalls.
+        class RaisingClient:
+            calls = 0
+
+            def get(self, url, etag=None):
+                raise RuntimeError("network exploded")
+
+        db = self.scratch / "poller-m6b.db"
+        st = Store(db)
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 REGISTRATION, now=T0)
+        iid = result["incident"]["id"]
+        st.close()
+        argv = ["poller.py", "--db", str(db), "--repo",
+                "%d=%s" % (REPO_ID, REPO), "--once"]
+        with mock.patch.dict(os.environ,
+                             {"GITHUB_TOKEN": "test-token"}), \
+                mock.patch.object(poller, "GitHubClient",
+                                  lambda store, token: RaisingClient()), \
+                mock.patch.object(sys, "argv", argv):
+            rc = poller.main()
+        self.assertEqual(rc, 0)
+        st2 = Store(db)
+        self.stores.append(st2)
+        self.assertIsNotNone(st2.get_incident(iid)["sent_at"])
+
+    def test_m7_engine_intake_failure_does_not_block_tick(self):
+        # Round-3 M7: engine.main wrapped intake AND tick in one
+        # try, so a broken outbox (here: a directory) skipped the
+        # tick and the due incident was never sent - poller.main,
+        # separately guarded, did not have the defect. Now the
+        # tick runs and the intake failure shows in the exit code.
+        db = self.scratch / "engine-m7.db"
+        st = Store(db)
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 REGISTRATION,
+                                 now=store_mod.now_ts())
+        iid = result["incident"]["id"]
+        st.close()
+        argv = ["engine.py", "--db", str(db), "--bridge-outbox",
+                str(self.scratch), "--once"]
+        with mock.patch.object(sys, "argv", argv):
+            rc = engine_mod.main()
+        self.assertEqual(rc, 1)
+        outbox = Path(db).parent / "outbox.jsonl"
+        self.assertIn(iid, outbox.read_text(encoding="utf-8"))
+        st2 = Store(db)
+        self.stores.append(st2)
+        self.assertIsNotNone(st2.get_incident(iid)["sent_at"])
 
     # -- budget guard ---------------------------------------------------------
 
