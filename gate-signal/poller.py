@@ -32,16 +32,21 @@ cap, not an absolute ceiling on the charged count. Admission is
 checked at cycle start, before every PR batch, and before every
 list request (pulls pages, the closed walk, the protection
 fetch, per-PR list pages). Work already admitted can carry the
-count past 900 by a bounded amount: one in-flight PR batch (at
-most BATCH_PROJECTION charged requests, including the
-protection fetch and the single status fetch) plus, in stop
-mode, the open-red-only re-checks (fix M3: an already-open red
-is always re-checked, at most 7 charged requests per open PR
-per cycle - 3 pages per list for check-runs and workflow
-runs, plus the single status fetch; the round-3 text claimed
-BATCH_PROJECTION here, which the unbounded list pagination
-made false - round-4 minor). New work stops the moment the
-count reaches 900. In
+count past 900 only through the cap-exempt lane below: every
+gated request (pulls pages, the closed walk, the protection
+fetch, per-PR list pages, and - since round 5, fix M-E - the
+single status fetch) is admitted individually, so gated work
+alone never pushes the count past 900; BATCH_PROJECTION
+governs only the restricted-mode threshold (at 800 the cycle
+degrades to changed/open PRs). The overshoot comes from stop
+mode's open-red-only re-checks (fix M3: an already-open red
+is always re-checked, at most 8 charged requests per open PR
+per cycle - the protection fetch, 3 pages per list for
+check-runs and workflow runs, and the single status fetch;
+the round-3 text claimed BATCH_PROJECTION here, which the
+unbounded list pagination made false - round-4 minor; the
+round-4 text said 7 and forgot the protection fetch). New
+work stops the moment the count reaches 900. In
 stop mode the cycle degrades to open-red-only checking, never
 to total blindness. The hard stop also fires when the last seen
 X-RateLimit-Remaining drops below the fleet floor (5000 total
@@ -194,7 +199,20 @@ class GitHubClient:
             with urllib.request.urlopen(request, timeout=30) as response:
                 status = response.status
                 headers = response.headers
-                data = json.loads(response.read().decode("utf-8"))
+                try:
+                    data = json.loads(
+                        response.read().decode("utf-8"))
+                except ValueError:
+                    # Round-5 minor: an undecodable 200 body used
+                    # to raise out of get() - the list lanes
+                    # degraded via _fetch_pages_safe, but the
+                    # direct callers (required_contexts, the
+                    # status fetch) crashed into the per-PR
+                    # guard. A garbled body is no data: the
+                    # callers' not-200/no-data paths handle it.
+                    log.warning("undecodable response body from"
+                                " %s; treating as no data", url)
+                    data = None
                 new_etag = headers.get("ETag")
         except urllib.error.HTTPError as error:
             status = error.code
@@ -310,6 +328,16 @@ def required_contexts(store, client, repo, base, now,
         % (API, repo["full_name"], base))
     if status != 200 or not data:
         return cached
+    if not isinstance(data, dict):
+        # Round-5 minor: the payload shape was assumed - a
+        # non-object body (a list, a string) raised
+        # AttributeError on .get into the per-PR guard and
+        # failed the PR's whole observation. Degrade to the
+        # cache like any other unusable response.
+        log.warning("protection payload for %s/%s is not an"
+                    " object; using the cached contexts",
+                    repo["full_name"], base)
+        return cached
     # Round-4 minor: only string contexts are kept - a non-string
     # context from the payload was persisted into the cache and
     # polluted every later requiredness comparison; and the
@@ -370,6 +398,14 @@ def _fetch_pages(store, client, url, list_key=None, use_etag=True,
     truncated walk returns (True, items, {}) - the items fetched
     are usable, but NO etags and no pages: cursor are produced,
     so a partial list is never persisted as if it were whole.
+
+    Round-5 minor: a truncated walk now returns ok=False WITH
+    its items. ok=True hid the truncation entirely: the caller
+    ingested the partial list and advanced the PR's SHA cursor
+    as if the whole list had been seen, so a red living on an
+    unfetched page was missed AND marked seen. Callers ingest
+    the items (they are real observations) but treat the fetch
+    as failed for cursor purposes.
     """
     items = []
     etags = {}
@@ -380,7 +416,7 @@ def _fetch_pages(store, client, url, list_key=None, use_etag=True,
         if max_pages is not None and pages >= max_pages:
             log.warning("list fetch for %s truncated at %d pages"
                         " by the caller bound", url, max_pages)
-            return True, items, {}
+            return False, items, {}
         if not cap_exempt and _cap_reached(store, now):
             log.warning("budget hard cap reached; list fetch"
                         " stopped at %s", current)
@@ -498,8 +534,21 @@ def _cached_views(store, repo_id):
 
 
 def _pr_view(pr):
-    return {"number": pr["number"], "sha": pr["head"]["sha"],
-            "base": pr["base"]["ref"], "updated_at": pr.get("updated_at")}
+    # Round-5 minor: the TYPES were never validated - a numeric
+    # sha or a dict base produced a view the cached-views check
+    # (fix M8) would have dropped, but the fresh path carried
+    # it into URL building and the SHA cursor. A valid view has
+    # an int number and string sha and base; anything else is
+    # malformed and loses only itself (via _pr_views).
+    number = pr["number"]
+    sha = pr["head"]["sha"]
+    base = pr["base"]["ref"]
+    if isinstance(number, bool) or not isinstance(number, int) \
+            or not isinstance(sha, str) \
+            or not isinstance(base, str):
+        raise ValueError("malformed pulls entry: %r" % (pr,))
+    return {"number": number, "sha": sha,
+            "base": base, "updated_at": pr.get("updated_at")}
 
 
 def _pr_views(prs):
@@ -512,7 +561,7 @@ def _pr_views(prs):
     for pr in prs or []:
         try:
             views.append(_pr_view(pr))
-        except (KeyError, TypeError, AttributeError):
+        except (KeyError, TypeError, AttributeError, ValueError):
             log.warning("skipping malformed pulls entry: %r", pr)
     return views
 
@@ -698,6 +747,22 @@ def _fetch_pr_events(store, client, repo, pr, cap_exempt=False,
     ok = True
     events = []
     pending = {}
+
+    def convert(fn, items, what):
+        # Round-5 M-I: one malformed item in a list used to
+        # raise out of the comprehension and brick the PR's
+        # whole observation for the cycle (every event lost,
+        # the SHA cursor never advanced). Items convert one by
+        # one now; a bad item loses only itself.
+        out = []
+        for item in items or []:
+            try:
+                out.append(fn(item))
+            except Exception:
+                log.warning("skipping malformed %s item: %r",
+                            what, item)
+        return out
+
     # Round-4 minor: cap-exempt (stop-mode) fetches are bounded
     # to 3 pages per list - they used to paginate without any
     # bound, which made the module docstring's stop-mode bound
@@ -710,8 +775,14 @@ def _fetch_pr_events(store, client, repo, pr, cap_exempt=False,
     pending.update(etags)
     if not good:
         ok = False
-    elif crs is not None:
-        events += [check_run_event(repo, number, cr) for cr in crs]
+    if crs is not None:
+        # Round-5 minor: items from a truncated fetch are
+        # ingested (real observations) even though the fetch
+        # counts as failed for cursor purposes - the old elif
+        # discarded them together with the failure.
+        events += convert(
+            lambda cr: check_run_event(repo, number, cr), crs,
+            "check-runs")
     good, wrs, etags = _fetch_pages(
         store, client, "%s/repos/%s/actions/runs?head_sha=%s&per_page=100"
         % (API, full, sha), "workflow_runs",
@@ -719,17 +790,32 @@ def _fetch_pr_events(store, client, repo, pr, cap_exempt=False,
     pending.update(etags)
     if not good:
         ok = False
-    elif wrs is not None:
-        events += [workflow_run_event(repo, number, wr) for wr in wrs]
+    if wrs is not None:
+        events += convert(
+            lambda wr: workflow_run_event(repo, number, wr), wrs,
+            "workflow-runs")
     url = "%s/repos/%s/commits/%s/status" % (API, full, sha)
-    status, data, etag, _ = client.get(url, store.get_cursor("etag:" + url))
-    if status == 200 and data:
-        if etag:
-            pending[url] = etag
-        events += [status_event(repo, number, sha, s)
-                   for s in data.get("statuses", [])]
-    elif status != 304:
+    if not cap_exempt and _cap_reached(store, now):
+        # Round-5 M-E: the combined-status fetch was the one
+        # charged request in the per-PR batch with NO admission
+        # gate - it spent at and past the cap for non-exempt
+        # PRs. It is gated like every other request now; a
+        # refusal fails the observation, so the SHA cursor does
+        # not advance on a partial look.
+        log.warning("budget hard cap reached; status fetch"
+                    " refused for %s PR %s", full, number)
         ok = False
+    else:
+        status, data, etag, _ = client.get(
+            url, store.get_cursor("etag:" + url))
+        if status == 200 and isinstance(data, dict) and data:
+            if etag:
+                pending[url] = etag
+            events += convert(
+                lambda s: status_event(repo, number, sha, s),
+                data.get("statuses", []), "statuses")
+        elif status != 304:
+            ok = False
     return ok, events, pending
 
 
@@ -758,8 +844,14 @@ def _process_pr(store, client, repo, repo_view, pr, now,
     good, events, pending = _fetch_pr_events(
         store, client, repo_view, pr, cap_exempt=has_open, now=now)
     # Oldest first, so a green cannot be forgotten before its
-    # red inside one cycle (minor fix).
-    events.sort(key=lambda e: e.get("red_at") or "")
+    # red inside one cycle (minor fix). Round-5 minor: the sort
+    # compares PARSED timestamps - the old string key sorted a
+    # fractional-second stamp before an earlier whole-second
+    # one ("...00.500Z" < "...00Z" lexicographically), the
+    # same string-compare class fixed in the closed walk.
+    events.sort(key=lambda e: store_mod._parse_iso(
+        e.get("red_at") or "")
+        or datetime.min.replace(tzinfo=timezone.utc))
     for event in events:
         result = receiver.ingest(store, event, required,
                                  registration, now)

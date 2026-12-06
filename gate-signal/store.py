@@ -72,6 +72,19 @@ def coerce_ts(value):
     return value
 
 
+def _ts_before(a, b):
+    """True when timestamp a is before b, comparing parsed
+    datetimes (round-5 minor: the string compare sorted a
+    fractional-second stamp before a whole-second one). When
+    either side does not parse, fall back to the string
+    compare so garbage keeps its old verdict."""
+    da = _parse_iso(a or "")
+    db = _parse_iso(b or "")
+    if da is not None and db is not None:
+        return da < db
+    return (a or "") < (b or "")
+
+
 def check_slug(name):
     """Draft section 1: lowercase, runs of non [a-z0-9] become one '-',
     leading/trailing '-' stripped, truncated to 48 chars. Minor fix:
@@ -663,7 +676,7 @@ class Store:
             # able to resolve the incident, while a green that
             # positively asserts the WRONG app (N4) is the
             # dangerous direction and stays blocked.
-            if row["red_at"] and green_at < row["red_at"]:
+            if row["red_at"] and _ts_before(green_at, row["red_at"]):
                 continue  # a green predating its red closes nothing
             # Round-5 minor: "was it delivered" used to read
             # sent_at alone, so an incident delivered before its

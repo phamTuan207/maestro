@@ -88,11 +88,15 @@ on `<db>.lock`; the webhook receiver never ticks.
 - Budget guard counts charged requests only, verified against
   `X-RateLimit-Remaining` (ruling 2026-12-06): 900 charged/hour is
   a work-ADMISSION cap (fix M13, round 3) - admission is checked
-  before every list request and every PR batch, and admitted work
+  before every list request, every PR batch and the single
+  status fetch (the status fetch was the last ungated one until
+  round 5, fix M-E), and admitted work
   may finish past 900 by at most one batch projection (4 charged
   requests, protection fetch included), plus the stop-mode
-  open-red re-checks. Stop mode degrades to open-red-only, never
-  to blindness.
+  open-red re-checks (at most 8 charged requests per open PR per
+  cycle: the protection fetch, up to 3 pages each for check-runs
+  and workflow runs, and the single status fetch). Stop mode
+  degrades to open-red-only, never to blindness.
 - The closed-PR walk (ruling 2026-12-06) reads
   `pulls?state=closed&sort=updated&direction=desc`, stops after
   the first page entirely older than the last poll, and is

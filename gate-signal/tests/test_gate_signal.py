@@ -1742,6 +1742,106 @@ class GateSignalTest(unittest.TestCase):
             {"author": None, "target_chat": "chat-x"})
         self.assertEqual((author, chat), (None, None))
 
+    def test_ma_resolve_guards_callable_and_mapping(self):
+        # Round-5 M-A (MAJOR): resolve()'s bare-callable and
+        # plain-mapping branches were unguarded - a raising
+        # callable propagated into ingest, and a callable
+        # returning an (author, chat) PAIR was silently
+        # unregistered. Both are guarded now and route through
+        # _clean_lookup_result, like the lookup path.
+        def boom(repo_id, pr):
+            raise RuntimeError("source down")
+
+        self.assertEqual(
+            registration_mod.resolve(boom, REPO_ID, 1372),
+            (None, None))
+        pair = lambda repo_id, pr: ("momo", "momo-main")
+        self.assertEqual(
+            registration_mod.resolve(pair, REPO_ID, 1372),
+            ("momo", "momo-main"))
+        self.assertEqual(
+            registration_mod.resolve(
+                registration_mod.MappingRegistrationSource(pair),
+                REPO_ID, 1372),
+            ("momo", "momo-main"))
+
+        class BadMapping:
+            def get(self, key):
+                raise RuntimeError("no get")
+
+        self.assertEqual(
+            registration_mod.resolve(BadMapping(), REPO_ID, 1372),
+            (None, None))
+        # A malformed raw result resolves to unregistered,
+        # never raises.
+        weird = lambda repo_id, pr: 42
+        self.assertEqual(
+            registration_mod.resolve(weird, REPO_ID, 1372),
+            (None, None))
+
+    def test_m31_registration_keys_validated(self):
+        # Round-5 minor: registration file keys were never
+        # validated - a typo'd key loaded cleanly, matched
+        # nothing at lookup, and failed silently. Malformed
+        # keys are dropped at load and counted by
+        # startup_problem.
+        reg_file = self.scratch / "registration.json"
+        reg_file.write_text(json.dumps({
+            "not-a-key": {"author": "mallory",
+                          "target_chat": "mallory-main"},
+            "%d:1372" % REPO_ID: {"author": "momo",
+                                  "target_chat": "momo-main"}}),
+            encoding="utf-8")
+        source = registration_mod.JsonFileRegistrationSource(
+            reg_file)
+        problem = source.startup_problem()
+        self.assertIsNotNone(problem)
+        self.assertIn("1 malformed", problem)
+        self.assertEqual(source.lookup(REPO_ID, 1372),
+                         ("momo", "momo-main"))
+
+    def test_m8_registration_stamp_includes_size(self):
+        # Round-5 minor: the reload stamp was mtime alone - a
+        # same-mtime rewrite (one-second granularity) of a
+        # different size was served stale. The stamp is now
+        # (mtime, size), and a failed load clears it.
+        reg_file = self.scratch / "registration.json"
+        reg_file.write_text(json.dumps(
+            {"%d:1372" % REPO_ID: {"author": "momo",
+                                   "target_chat": "momo-main"}}),
+            encoding="utf-8")
+        fixed = 1700000000  # identical mtime for both versions
+        os.utime(reg_file, (fixed, fixed))
+        source = registration_mod.JsonFileRegistrationSource(
+            reg_file)
+        self.assertEqual(source.lookup(REPO_ID, 1372),
+                         ("momo", "momo-main"))
+        reg_file.write_text(json.dumps(
+            {"%d:1372" % REPO_ID: {"author": "marin",
+                                   "target_chat": "marin-main"},
+             "%d:2000" % REPO_ID: {"author": "momo",
+                                   "target_chat": "momo-main"}}),
+            encoding="utf-8")
+        os.utime(reg_file, (fixed, fixed))
+        self.assertEqual(source.lookup(REPO_ID, 1372),
+                         ("marin", "marin-main"))
+
+    def test_m26_registration_deep_nesting_fails_loud(self):
+        # Round-5 minor: a deeply nested registration file
+        # raises RecursionError out of json.loads - not a
+        # ValueError - and it used to escape startup_problem
+        # (and _load) and crash the caller. It is a loud
+        # problem string / undeliverable lookup now.
+        reg_file = self.scratch / "registration.json"
+        reg_file.write_text("[" * 5000 + "]" * 5000,
+                            encoding="utf-8")
+        source = registration_mod.JsonFileRegistrationSource(
+            reg_file)
+        problem = source.startup_problem()
+        self.assertIsNotNone(problem)
+        self.assertEqual(source.lookup(REPO_ID, 1372),
+                         (None, None))
+
     def test_me_poller_main_once(self):
         # Round-2 M-E: the production entry point itself - flock,
         # token, registration wiring, cycle + intake + tick - runs
@@ -2198,6 +2298,14 @@ class GateSignalTest(unittest.TestCase):
         # Fix B4: the projection is re-checked per PR batch; once the
         # charged count crosses the hard cap mid-cycle, non-open PRs
         # are skipped while open-red PRs are still checked (M3).
+        # Round-5 expectation change (fix M-E): PR 2001's batch
+        # used to complete its status fetch past the cap and
+        # advance its SHA cursor. The status fetch is gated now,
+        # so the batch that reaches the cap FAILS its observation
+        # (status refused at 900) and the cursor does not
+        # advance - the PR is retried next cycle. The B4
+        # properties stand: 2002 is skipped outright, the open
+        # 2003 is still re-checked (cap-exempt).
         st = self.make_store()
         open_inc = receiver.ingest(st, make_event(pr=2003),
                                    REQUIRED, REGISTRATION, now=T0)
@@ -2208,7 +2316,7 @@ class GateSignalTest(unittest.TestCase):
         repos = [{"id": REPO_ID, "full_name": REPO}]
         summary = poller.poll_cycle(st, client, repos, T0, REGISTRATION)
         self.assertEqual(summary["budget"], "stop")
-        self.assertEqual(st.get_cursor("pr_sha:%s:2001" % REPO_ID), SHA)
+        self.assertIsNone(st.get_cursor("pr_sha:%s:2001" % REPO_ID))
         self.assertIsNone(st.get_cursor("pr_sha:%s:2002" % REPO_ID))
         self.assertEqual(st.get_cursor("pr_sha:%s:2003" % REPO_ID), SHA)
 
@@ -2708,6 +2816,131 @@ class GateSignalTest(unittest.TestCase):
                           REGISTRATION)
         self.assertIsNone(st.get_cursor("last_poll:%s" % REPO_ID))
 
+    def test_me_status_fetch_gated_and_exempt_bound(self):
+        # Round-5 M-E (MAJOR): the combined-status fetch was
+        # the one charged request in the per-PR batch with no
+        # admission gate, and the documented stop-mode bound
+        # (7 per open PR) forgot the protection fetch - the
+        # true bound is 8 per open PR.
+        # (a) The gate: from 896 charged, the batch spends
+        # pulls/closed/protection/check-runs up to exactly 900;
+        # the workflow-runs fetch is refused by its own gate
+        # and the status fetch must now be refused too - the
+        # total lands ON the cap, not past it.
+        st = self.make_store()
+        self.fill_rate_log(st, 896)
+        cr = check_run_payload()["check_run"]
+        routes = repo_routes([pr_obj(1372)], crs=[cr])
+        client = ChargingFakeClient(routes, st)
+        summary = poller.poll_cycle(
+            st, client, [{"id": REPO_ID, "full_name": REPO}], T0,
+            REGISTRATION)
+        self.assertEqual(st.count_requests_total(), 900)
+        status_url = "%s/repos/%s/commits/%s/status" % (API, REPO,
+                                                        SHA)
+        self.assertNotIn(status_url, client.fetched)
+        self.assertEqual(summary["failed_prs"], 1)
+        # (b) The bound: two already-open reds are re-checked
+        # even at the cap (cap-exempt), 3-page lists each -
+        # the exempt spend past 900 stays within 8 per open
+        # PR, status fetches included.
+        st = self.make_store("me-bound.db")
+        receiver.ingest(st, make_event(), REQUIRED, REGISTRATION,
+                        now=T0)
+        receiver.ingest(st, make_event(pr=2000, provider_id=88,
+                                       run_id=888),
+                        REQUIRED, REGISTRATION, now=T0)
+        self.fill_rate_log(st, 897)
+        sha2 = "e" * 40
+        routes = repo_routes([pr_obj(1372), pr_obj(2000, sha2)])
+        for sha, crs in ((SHA, [cr]),
+                         (sha2, [dict(cr, head_sha=sha2)])):
+            base = "%s/repos/%s/commits/%s/check-runs?per_page=100" \
+                % (API, REPO, sha)
+            routes[base] = (200, {"check_runs": crs}, None,
+                            {"Link": '<%s&page=2>; rel="next"'
+                             % base})
+            routes[base + "&page=2"] = (
+                200, {"check_runs": []}, None,
+                {"Link": '<%s&page=3>; rel="next"' % base})
+            routes[base + "&page=3"] = (200, {"check_runs": []},
+                                        None)
+            rbase = "%s/repos/%s/actions/runs?head_sha=%s" \
+                "&per_page=100" % (API, REPO, sha)
+            routes[rbase] = (200, {"workflow_runs": []}, None,
+                             {"Link": '<%s&page=2>; rel="next"'
+                              % rbase})
+            routes[rbase + "&page=2"] = (
+                200, {"workflow_runs": []}, None,
+                {"Link": '<%s&page=3>; rel="next"' % rbase})
+            routes[rbase + "&page=3"] = (200, {"workflow_runs": []},
+                                         None)
+            routes["%s/repos/%s/commits/%s/status"
+                   % (API, REPO, sha)] = (200, {"statuses": []},
+                                          None)
+        client = ChargingFakeClient(routes, st)
+        poller.poll_cycle(
+            st, client, [{"id": REPO_ID, "full_name": REPO}], T0,
+            REGISTRATION)
+        total = st.count_requests_total()
+        self.assertGreater(total, 900)
+        self.assertLessEqual(total, 900 + 2 * 8)
+        for sha in (SHA, sha2):
+            self.assertIn(
+                "%s/repos/%s/commits/%s/status" % (API, REPO, sha),
+                client.fetched)
+
+    def test_mi_malformed_list_item_loses_only_itself(self):
+        # Round-5 M-I (MAJOR): one malformed item in a
+        # check-runs list used to raise out of the conversion
+        # comprehension and brick the PR's whole observation
+        # for the cycle. The bad item loses only itself now.
+        st = self.make_store()
+        cr = check_run_payload()["check_run"]
+        routes = repo_routes([pr_obj(1372)],
+                             crs=["garbage-item", cr])
+        client = FakeClient(routes)
+        summary = poller.poll_cycle(
+            st, client, [{"id": REPO_ID, "full_name": REPO}], T0,
+            REGISTRATION)
+        self.assertEqual(summary["created"], 1)
+        self.assertEqual(summary["failed_prs"], 0)
+
+    def test_m2_truncated_list_ingested_without_cursor(self):
+        # Round-5 minor: a cap-exempt list truncated at the
+        # 3-page bound returned ok=True, so its items were
+        # ingested AND the PR's SHA cursor advanced as if the
+        # whole list had been seen. Truncated items are still
+        # ingested (real observations), but the fetch counts as
+        # failed for cursor purposes.
+        st = self.make_store()
+        receiver.ingest(st, make_event(), REQUIRED, REGISTRATION,
+                        now=T0)
+        cr = dict(check_run_payload()["check_run"], id=999,
+                  check_suite={"id": 999})
+        base = "%s/repos/%s/commits/%s/check-runs?per_page=100" \
+            % (API, REPO, SHA)
+        routes = repo_routes([pr_obj(1372)])
+        routes[base] = (200, {"check_runs": [cr]}, None,
+                        {"Link": '<%s&page=2>; rel="next"' % base})
+        routes[base + "&page=2"] = (
+            200, {"check_runs": []}, None,
+            {"Link": '<%s&page=3>; rel="next"' % base})
+        routes[base + "&page=3"] = (
+            200, {"check_runs": []}, None,
+            {"Link": '<%s&page=4>; rel="next"' % base})
+        routes[base + "&page=4"] = (200, {"check_runs": []}, None)
+        client = FakeClient(routes)
+        poller.poll_cycle(
+            st, client, [{"id": REPO_ID, "full_name": REPO}], T0,
+            REGISTRATION)
+        # The page-1 red (a new run) was ingested...
+        self.assertEqual(st.count_incidents(), 2)
+        # ...but the SHA cursor did not advance past a
+        # truncated list.
+        self.assertIsNone(
+            st.get_cursor("pr_sha:%s:1372" % REPO_ID))
+
     def test_minor_fractional_timestamps_compare_as_datetimes(self):
         # Round-4 minor: the closed-walk stop rule and filter
         # compared timestamps as strings; a fractional-second
@@ -2922,6 +3155,11 @@ class GateSignalTest(unittest.TestCase):
         # docstring's stop-mode bound. _fetch_pages now takes
         # max_pages; a truncated walk returns usable items but
         # NO etags (a partial list is never persisted as whole).
+        # Round-5 expectation change (the truncated-list minor):
+        # the truncated walk now returns ok=False WITH its
+        # items - ok=True hid the truncation, so the caller
+        # advanced the SHA cursor over a partial list. Items
+        # and the no-etags property are unchanged.
         st = self.make_store()
         base_url = "%s/repos/%s/commits/%s/check-runs?per_page=100" \
             % (API, REPO, SHA)
@@ -2938,7 +3176,7 @@ class GateSignalTest(unittest.TestCase):
         ok, items, etags = poller._fetch_pages(
             st, client, base_url, "check_runs", cap_exempt=True,
             max_pages=3)
-        self.assertTrue(ok)
+        self.assertFalse(ok)
         self.assertEqual(len(items), 3)
         self.assertEqual(etags, {})
         self.assertEqual(len(client.fetched), 3)
