@@ -1258,7 +1258,9 @@ def main():
                 store, outbox, registration)
         except Exception:
             log.exception("bridge intake failed, continuing")
-            intake = {"acks": 0, "receipts": 0, "acks_rejected": 0}
+            intake = {"acks": 0, "receipts": 0, "acks_rejected": 0,
+                      "provisional_transitioned": 0,
+                      "resolved_from_unresolved": 0, "unresolved_total": 0}
             intake_failed = True
         # Fix M9 (round 4): a failed tick is a failure - the old
         # code defaulted tick_actions to 0 and --once returned 0,

@@ -89,28 +89,16 @@ BACKUP_EVERY = 300
 # (ACKs are first-wins, receipts idempotent).
 TAIL_WINDOW = 256
 
-# Round-7 S2-R7-2 (coordinator ruling 2026-12-06): a bridge
-# receipt with no attested delivery row yet is held PENDING and
-# re-checked on later consume passes instead of being
-# discarded; it expires uncounted when the incident's ladder
-# completes or after this many consume passes without its
-# delivery row. It arms nothing while pending.
-# Round-8 S2-R8-2: the creating pass is the first COUNTED pass
-# (the end-of-pass re-check ages a row created moments earlier
-# in the same pass), so the effective lifetime is this bound
-# plus one: a row is dropped at the re-check where its pass
-# count exceeds the bound, i.e. after at most 21 consume
-# passes in total.
-PENDING_RECEIPT_MAX_PASSES = 20
-
-# Round-8 RT8-1: a genuine ACK judged before any sent_at
-# exists (the send-then-crash window) is held PENDING under
-# the same discipline as pending receipts - same bound, same
-# counting (the creating pass counts), expiry uncounted at
-# ladder completion or past the bound. It is never accepted
-# before both ACK-gate halves (sent_at AND a receipt on file)
-# hold.
-PENDING_ACK_MAX_PASSES = PENDING_RECEIPT_MAX_PASSES
+# Structural round: one bound for every provisional judgement of
+# either kind; a row starts at passes=0, ages by one per consume
+# pass in which it was re-judged and remained waiting (the creating
+# pass counts as the first), and transitions to the durable
+# `unresolved` state when its count reaches this bound (passes >= 21
+# after the increment, Sol C3); the bound is an operational
+# threshold, not an evidence deadline - unresolved rows are
+# re-examined by the same driver on every later pass and late
+# evidence still resolves them.
+PROVISIONAL_MAX_WAITING_PASSES = 21
 
 
 def _url_line(inc):
@@ -233,10 +221,10 @@ def _apply_outbox_entry(store, entry, registration=None):
 
 
 def _apply_outbox_entry_detailed(store, entry, registration=None):
-    """_apply_outbox_entry plus the record_ack rejection reason
-    (round-6 N3: the consumer defers a no-receipt rejection to
-    the end of the pass, which needs to tell it apart from a
-    final rejection). Returns (applied, reason)."""
+    """_apply_outbox_entry plus the record_ack rejection reason: it
+    returns the record_ack rejection reason, which the consumer and
+    the driver use to decide finality (structural round). Returns
+    (applied, reason)."""
     if not isinstance(entry, dict):
         log.warning("bridge outbox: skipping non-object entry")
         return None, None
@@ -298,10 +286,11 @@ def _apply_outbox_entry_detailed(store, entry, registration=None):
         # first, record after) the bridge's legitimate receipt
         # legitimately precedes its delivery row, and round 6's
         # final skip left the ACK gate dependent on the bridge
-        # re-receipting the duplicate send. The receipt is held
-        # PENDING and re-checked on later consume passes (see
-        # _attest_pending_receipts); it arms nothing while
-        # pending and expires uncounted, bounded.
+        # re-receipting the duplicate send. The receipt is held as a
+        # provisional judgement (structural round: one mechanism for
+        # every not-yet-final judgement) and re-checked on later
+        # consume passes (see _rejudge_provisional); it arms nothing
+        # while provisional.
         at = entry.get("at")
         normalized = store_mod.normalize_ts(at) \
             if isinstance(at, str) else None
@@ -334,15 +323,20 @@ def _apply_outbox_entry_detailed(store, entry, registration=None):
                         " to the intake time", iid, normalized)
             normalized = store_mod.now_ts()
         if not store.has_attested_delivery(iid):
-            store.add_pending_receipt(iid, normalized)
+            store.add_provisional(
+                iid, "receipt", {"at": normalized}, ["delivery"])
             log.warning("bridge outbox: receipt for %s has no"
                         " delivery to attest yet (no delivery"
-                        " row on file); holding it pending",
-                        iid)
+                        " row on file); holding it as a"
+                        " provisional judgement", iid)
             return None, None
         recorded = store.record_delivery(
             iid, "receipt", normalized)
-        store.clear_pending_receipts(iid)
+        # Structural round: the incident's other provisional receipts
+        # are NOT cleared here - each attests on its own in the
+        # driver, because under the receipt-governs bar an earlier
+        # receipt can lower the bar; record_delivery already dedupes
+        # identical receipts.
         if recorded:
             return "receipt", None
         # Round-7 R7-m3: an identical receipt is already on
@@ -424,186 +418,168 @@ def _outbox_offset(store, raw, inode):
     return 0
 
 
-def _attest_pending_receipts(store, result):
-    """Round-7 S2-R7-2: re-check receipts held pending for
-    their delivery row (coordinator ruling 2026-12-06:
-    non-final skip, bounded).
+def _ack_not_yet_final(store, entry, reason):
+    """Structural round, Sol C1 (per-decision invariance): a
+    rejection is FINAL only when no evidence that could still
+    arrive could change the verdict. record_ack reports the
+    verdict against current evidence; this helper decides
+    whether that verdict may be treated as final.
 
-    A pending receipt attests - becomes a real receipt row,
-    counted once in this pass's summary - as soon as an
-    attested delivery row for its incident exists. It expires
-    UNCOUNTED when the incident's ladder completes (no longer
-    open, green, or superseded), when the incident is gone, or
-    when its pass count exceeds PENDING_RECEIPT_MAX_PASSES
-    without its delivery row (the creating pass counts, so
-    the effective lifetime is the bound plus one: 21 consume
-    passes - round-8 S2-R8-2). While pending it arms nothing: the ACK
-    gate and the resend-skip read delivery rows only, and no
-    sent_at is stamped from a pending receipt.
-
-    Round-8 S2-R8-1: attestation is checked BEFORE the
-    ladder-completion expiry. Round 7 checked completion
-    first, so a receipt whose delivery row EXISTED at the
-    re-check was dropped uncounted when the incident had gone
-    green or been superseded in the same interval - expiry is
-    for receipts whose row never comes, not for ones whose
-    row is already there."""
-    attested = set()
-    for row in store.list_pending_receipts():
-        iid, at = row["incident_id"], row["at"]
-        if iid in attested:
-            continue  # one receipt on file moots the rest
-        inc = store.get_incident(iid)
-        if inc is not None \
-                and store.has_attested_delivery(iid):
-            if store.record_delivery(iid, "receipt", at):
-                result["receipts"] += 1
-            store.clear_pending_receipts(iid)
-            attested.add(iid)
-            log.info("bridge outbox: pending receipt for %s"
-                     " attested by its delivery row", iid)
-            continue
-        if inc is None or inc["status"] != "open" \
-                or inc["green_at"] or inc["superseded_by"]:
-            store.drop_pending_receipt(iid, at)
-            log.info("bridge outbox: pending receipt for %s"
-                     " expired uncounted (incident %s)",
-                     iid, "gone" if inc is None else "closed")
-            continue
-        passes = store.age_pending_receipt(iid, at)
-        if passes > PENDING_RECEIPT_MAX_PASSES:
-            store.drop_pending_receipt(iid, at)
-            log.warning("bridge outbox: pending receipt for %s"
-                        " expired uncounted after %d passes"
-                        " without a delivery row (bound %d;"
-                        " the creating pass counts, so the"
-                        " effective lifetime is %d passes)",
-                        iid, passes, PENDING_RECEIPT_MAX_PASSES,
-                        PENDING_RECEIPT_MAX_PASSES + 1)
-
-
-def _sent_at_missing(store, iid):
-    """Round-8 RT8-1: True when the incident has no usable
-    sent_at yet - the stamp is absent or unparseable (an
-    unparseable stamp reads as unset in record_ack too, fix
-    B3). Only then is an "ack not after sent_at" rejection
-    not-yet-final: the delivery that stamps sent_at is
-    plausibly still in flight. With a parseable sent_at the
-    same reason is final (the message genuinely predates the
-    send, or its own timestamp is unusable)."""
-    inc = store.get_incident(iid)
-    if inc is None or not inc["sent_at"]:
-        return inc is not None
-    return store_mod._parse_iso(inc["sent_at"]) is None
-
-
-def _ack_not_yet_final(store, iid, reason):
-    """Round-8 RT8-1: the rejection reasons a pending ACK can
-    still outgrow on a later pass - its receipt has not landed
-    yet, or no sent_at exists yet for it to be after. Any
-    other reason is a final judgement."""
+    "no bridge receipt on file" is never final while the
+    incident exists in the intake flow: the receipt may land
+    in a later pass. "ack not after sent_at" is final only in
+    the two provably invariant shapes: the ACK's own timestamp
+    does not parse (it can never satisfy any bar), or it
+    predates the incident's detected_at (no valid receipt can
+    carry an `at` before detected_at - intake skips those -
+    so the bridge-attested bar can never drop to or below this
+    msg_ts). Every other not-after verdict can still be healed:
+    the sent_at stamp may not exist yet (the send-then-crash
+    window), or an earlier receipt may still arrive and lower
+    the bar. Any other reason is final at first judgement."""
     if reason == "no bridge receipt on file":
         return True
-    if reason == "ack not after sent_at":
-        return _sent_at_missing(store, iid)
-    return False
+    if reason != "ack not after sent_at":
+        return False
+    normalized = store_mod.normalize_ts(entry.get("msg_ts"))
+    msg_dt = store_mod._parse_iso(normalized) if normalized else None
+    if msg_dt is None:
+        return False
+    inc = store.get_incident(entry.get("incident_id"))
+    if inc is None:
+        return False
+    det_dt = store_mod._parse_iso(inc["detected_at"]) \
+        if inc["detected_at"] else None
+    if det_dt is not None and msg_dt < det_dt:
+        return False
+    return True
 
 
-def _rejudge_pending_acks(store, result, registration=None):
-    """Round-8 RT8-1: re-judge ACKs held pending because they
-    were judged before any sent_at existed (the send-then-
-    crash window - round 7's pending receipts healed the
-    receipt side of that window, but the companion ACK was
-    rejected "ack not after sent_at", a reason the round-6 N3
-    deferral does not cover, counted final and lost, so the
-    incident stayed open forever).
+def _ack_missing(store, entry):
+    """The evidence classes still outstanding for a provisional
+    ACK, for the row's `missing` list: "sent_at" when no
+    parseable stamp exists yet, "receipt" when no bridge
+    receipt is on file, and "earlier_receipt" when a receipt
+    is on file but the ACK predates the earliest attested one
+    (an earlier receipt may still arrive and lower the bar)."""
+    iid = entry.get("incident_id")
+    missing = []
+    inc = store.get_incident(iid)
+    sent_dt = store_mod._parse_iso(inc["sent_at"]) \
+        if inc is not None and inc["sent_at"] else None
+    if sent_dt is None:
+        missing.append("sent_at")
+    receipt_at = store.delivery_time_any(iid, "receipt")
+    if receipt_at is None:
+        missing.append("receipt")
+    else:
+        normalized = store_mod.normalize_ts(entry.get("msg_ts"))
+        msg_dt = store_mod._parse_iso(normalized) if normalized else None
+        receipt_dt = store_mod._parse_iso(receipt_at)
+        if msg_dt is not None and receipt_dt is not None \
+                and msg_dt < receipt_dt:
+            missing.append("earlier_receipt")
+    return missing
 
-    Runs at the end of every consume pass, AFTER
-    _attest_pending_receipts, so a receipt attested by a
-    delivery row that landed since the last pass is on file
-    before the ACK is re-judged. A pending ACK resolves
-    exactly once: accepted (counted here), finally rejected
-    (counted here, with the round-7 R7-m2 duplicate rule), or
-    expired UNCOUNTED when the incident's ladder completes
-    (closed, green, superseded, or gone) or after
-    PENDING_ACK_MAX_PASSES passes - the same bounded
-    discipline as pending receipts. It is never accepted
-    before both gate halves hold: the re-judge is a plain
-    record_ack, which enforces sent_at AND the receipt.
 
-    Round-9 RT9-1: record_ack times the ACK against the
-    delivery it answered (the earlier of the sent_at stamp
-    and the earliest attested receipt time), so a pending
-    ACK whose msg_ts predates the RETRY's stamp but follows
-    the attested original delivery is accepted here; round
-    8's re-judge compared it against the retry's stamp
-    alone and finally rejected it under production timing.
-    """
-    for row in store.list_pending_acks():
-        iid = row["incident_id"]
-        inc = store.get_incident(iid)
-        if inc is None or inc["status"] != "open" \
-                or inc["green_at"] or inc["superseded_by"]:
-            store.drop_pending_ack(row["id"])
-            log.info("bridge outbox: pending ack for %s expired"
-                     " uncounted (incident %s)",
-                     iid, "gone" if inc is None else "closed")
-            continue
+def _rejudge_provisional(store, result, registration=None):
+    """Structural round: one driver, one fixed global order on EVERY
+    pass shape including missing-file and OSError-at-open. Receipts
+    in both states (waiting and unresolved) are re-checked before
+    ACKs in both states; rows created in the current pass are
+    included in that pass's run. Aging happens once, after
+    reconciliation, and only for waiting rows actually re-judged
+    this pass; a transition to `unresolved` is not counted as an
+    attestation, acceptance or rejection, and
+    "resolved_from_unresolved" classifies the source of a resolution
+    (it is not an additional count)."""
+    # Step 1: receipts first, waiting and unresolved alike.
+    for row in store.list_provisional(kind="receipt"):
         try:
-            entry = json.loads(row["entry"])
+            payload = json.loads(row["payload"])
         except ValueError:
-            store.drop_pending_ack(row["id"])
-            log.warning("bridge outbox: pending ack for %s is"
+            store.drop_provisional(row["id"])
+            continue
+        outcome = store.attest_provisional_receipt(
+            row["id"], row["incident_id"], payload.get("at"))
+        if outcome == "recorded":
+            result["receipts"] += 1
+            if row["state"] == "unresolved":
+                result["resolved_from_unresolved"] += 1
+        elif outcome == "already":
+            if row["state"] == "unresolved":
+                result["resolved_from_unresolved"] += 1
+        # "no_delivery": the row stays for the aging step.
+    # Step 2: ACKs, waiting and unresolved alike, judged by the
+    # same function intake uses.
+    unjudged = set()
+    for row in store.list_provisional(kind="ack"):
+        iid = row["incident_id"]
+        try:
+            entry = json.loads(row["payload"])
+        except ValueError:
+            log.warning("bridge outbox: provisional ack for %s is"
                         " not JSON, dropping it", iid)
+            store.drop_provisional(row["id"])
             continue
         try:
             applied, reason = _apply_outbox_entry_detailed(
                 store, entry, registration)
         except sqlite3.OperationalError:
-            # Transient: leave the row pending for the next
-            # pass, unaged - the re-judge never happened.
+            # Transient: the row was not judged this pass; it
+            # stays, unaged, for the next pass.
+            unjudged.add(row["id"])
             log.exception("bridge outbox: transient store"
-                          " failure re-judging pending ack for"
-                          " %s; retried next consume", iid)
+                          " failure re-judging provisional ack"
+                          " for %s; retried next consume", iid)
             continue
         except Exception:
-            # Permanent for this entry (mirrors apply_entry's
-            # classification): drop it rather than wedge every
-            # later pass behind it.
-            log.exception("bridge outbox: pending ack for %s"
+            log.exception("bridge outbox: provisional ack for %s"
                           " hit a permanent error, dropping it",
                           iid)
-            store.drop_pending_ack(row["id"])
+            store.drop_provisional(row["id"])
             continue
         if applied == "ack":
             result["acks"] += 1
-            store.drop_pending_ack(row["id"])
+            if row["state"] == "unresolved":
+                result["resolved_from_unresolved"] += 1
+            store.drop_provisional(row["id"])
         elif applied == "ack_rejected" \
-                and _ack_not_yet_final(store, iid, reason):
-            passes = store.age_pending_ack(row["id"])
-            if passes > PENDING_ACK_MAX_PASSES:
-                store.drop_pending_ack(row["id"])
-                log.warning("bridge outbox: pending ack for %s"
-                            " expired uncounted after %d passes"
-                            " without both ACK-gate halves"
-                            " (bound %d; the creating pass"
-                            " counts, so the effective lifetime"
-                            " is %d passes)",
-                            iid, passes, PENDING_ACK_MAX_PASSES,
-                            PENDING_ACK_MAX_PASSES + 1)
+                and _ack_not_yet_final(store, entry, reason):
+            store.update_provisional_missing(
+                row["id"], _ack_missing(store, entry))
         elif applied == "ack_rejected":
             inc = store.get_incident(iid)
             if not (reason == "incident no longer open"
                     and inc is not None
                     and inc["status"] == "acked"):
-                # Round-7 R7-m2, mirrored: a duplicate against
-                # an already-acked incident is not a rejection.
+                # Round-7 R7-m2, kept: a duplicate against an
+                # already-acked incident is not a rejection.
                 result["acks_rejected"] += 1
-            store.drop_pending_ack(row["id"])
+            if row["state"] == "unresolved":
+                result["resolved_from_unresolved"] += 1
+            store.drop_provisional(row["id"])
         else:
-            # The entry no longer applies at all (e.g. its
-            # shape fails validation on re-judge): drop it.
-            store.drop_pending_ack(row["id"])
+            # The entry no longer applies at all: drop it.
+            store.drop_provisional(row["id"])
+    # Step 3: aging and transition, waiting rows only, once,
+    # after reconciliation. Unresolved rows never age.
+    for row in store.list_provisional(state="waiting"):
+        if row["id"] in unjudged:
+            continue
+        passes = store.age_provisional(row["id"])
+        if passes is not None \
+                and passes >= PROVISIONAL_MAX_WAITING_PASSES:
+            store.transition_provisional(row["id"])
+            result["provisional_transitioned"] += 1
+    result["unresolved_total"] = store.count_provisional(
+        state="unresolved")
+
+
+def _new_intake_result():
+    return {"acks": 0, "receipts": 0, "acks_rejected": 0,
+            "provisional_transitioned": 0,
+            "resolved_from_unresolved": 0, "unresolved_total": 0}
 
 
 def consume_bridge_outbox(store, path, registration=None):
@@ -636,71 +612,36 @@ def consume_bridge_outbox(store, path, registration=None):
     WITHOUT advancing past the entry, so a valid ACK is retried
     next consume instead of being lost like a poisoned line.
 
-    Round-6 N3: an ACK rejected only because its bridge receipt
-    has not been recorded yet is deferred to the end of the
-    pass and re-judged after all receipts in the pass are on
-    file, so an ACK line that precedes its receipt line in the
-    same file is not permanently lost.
-
-    Round-7 S2-R7-1: the deferral holds only on a COMPLETED
-    pass. When the pass stops early (a transient failure on a
-    later entry) or the tail entry fails transiently, the
-    cursor is rolled back to the earliest deferred ACK line
-    instead of abandoning the deferrals - round 6 skipped the
-    re-judge on an early stop with the cursor already past the
-    ACK line (counted in no pass, never re-read), and ran the
-    re-judge after a transient tail failure, rejecting the ACK
-    before its tail receipt had landed.
-
-    Round-7 S2-R7-2: receipts with no attested delivery row
-    yet are held pending (Store.add_pending_receipt) and
-    re-checked at the end of every pass, BEFORE the deferred
-    re-judge, so a receipt attested by a delivery row that
-    landed since the last pass can satisfy a deferred ACK in
-    the same pass.
-
-    Round-8 RT8-1: an ACK rejected only because no sent_at
-    exists yet (the same send-then-crash window, ACK side) is
-    held pending (Store.add_pending_ack) instead of counted
-    final, and re-judged at the end of every pass after the
-    pending receipts - see _rejudge_pending_acks.
-
-    Round-9 RT9-2: the same hold now covers a re-judged ACK
-    whose only missing gate half is the receipt - the N3
-    deferral is pass-scoped, so a receipt landing in a later
-    pass used to come too late for an ACK already counted
-    final in its own pass. It pends under the same bounded
-    pending_acks discipline and resolves exactly once when
-    the receipt attests.
+    Structural round: one provisional-judgement mechanism replaces
+    the in-pass deferral and both pending tables; a not-yet-final
+    judgement is held durably at first judgement and re-judged by
+    one driver (_rejudge_provisional) at the end of every pass in a
+    fixed global order (receipts, then ACKs, then aging); expiry
+    transitions to a durable `unresolved` state instead of
+    dropping; finality is per-decision invariance (Sol C1).
     """
-    result = {"acks": 0, "receipts": 0, "acks_rejected": 0}
+    result = _new_intake_result()
     path = Path(path)
     try:
         handle = open(path, "rb")
     except FileNotFoundError:
         # Round-8 RT8-3: a missing outbox used to return
-        # before the pending re-checks, so on this pass shape
-        # pending receipts neither attested nor aged and
-        # pending ACKs were not re-judged - contrary to the
-        # ruling's "re-checked at the end of every consume
-        # pass". The re-checks are store-side and need no
-        # outbox; run them here too.
-        _attest_pending_receipts(store, result)
-        _rejudge_pending_acks(store, result, registration)
+        # before the provisional re-judgements, so on this pass
+        # shape provisional rows were neither reconciled nor aged.
+        # The unified driver is store-side and needs no outbox;
+        # run it here too.
+        _rejudge_provisional(store, result, registration)
         return result
     except OSError:
         # Round-9 RT9-3: any other OSError (e.g. the path is a
         # directory) still propagates - intake must fail loudly
         # so the drivers report it (fix M7), not silently
-        # consume nothing - but round 8's RT8-3 sibling stood:
-        # the raise happened BEFORE either pending re-check, so
-        # on this pass shape pending rows neither attested nor
-        # aged, and the ruling's "re-checked at the end of
-        # every consume pass" did not hold. The re-checks are
-        # store-side like the missing-file path; run them
-        # first, then re-raise.
-        _attest_pending_receipts(store, result)
-        _rejudge_pending_acks(store, result, registration)
+        # consume nothing - but the unified driver is store-side
+        # like the missing-file path; run it first, log the pass
+        # summary (structural round, rider R10-4), then re-raise.
+        _rejudge_provisional(store, result, registration)
+        log.info("bridge outbox: pass summary before re-raise: %s",
+                 result)
         raise
     with handle:
         # Round-4 minor: stat the OPEN handle - the old
@@ -712,25 +653,17 @@ def consume_bridge_outbox(store, path, registration=None):
         inode = snapshot.st_ino
         raw = handle.read(snapshot.st_size)
     offset = _outbox_offset(store, raw, inode)
-    deferred_acks = []  # round-6 N3, see apply_entry
 
-    def apply_entry(entry, allow_defer=True, line_start=0):
+    def apply_entry(entry):
         """Apply one parsed entry and count it. Returns False
         when the consume must stop WITHOUT advancing past the
         entry (a transient store failure; the entry is retried
         next consume).
 
-        Round-6 N3: an ACK rejected ONLY for "no bridge receipt
-        on file" is not final on first sight - when the ACK
-        line precedes its receipt line in the same pass, the
-        round-5 order (apply strictly in file order, advance
-        the cursor past the rejection) lost a genuine ACK
-        permanently and silently. Such ACKs are deferred and
-        re-judged once at the end of the pass, after every
-        receipt in the pass has been recorded; only the
-        re-judged verdict is counted. (record_ack logs each
-        attempt in the acks table, so both judgements stay
-        auditable.)"""
+        Structural round: a not-yet-final judgement is written as
+        a durable provisional row immediately and re-judged by
+        _rejudge_provisional at the end of this pass and every
+        later pass."""
         try:
             applied, reason = _apply_outbox_entry_detailed(
                 store, entry, registration)
@@ -762,57 +695,21 @@ def consume_bridge_outbox(store, path, registration=None):
             log.exception("bridge outbox: entry failed, skipping")
             return True
         if applied == "ack_rejected" \
-                and reason == "ack not after sent_at" \
-                and _sent_at_missing(
-                    store, entry.get("incident_id")):
-            # Round-8 RT8-1: the ACK was judged before any
-            # sent_at existed (send-then-crash window). That
-            # rejection is not final - the retry tick has not
-            # re-sent yet - but round 6's deferral covers only
-            # the no-receipt reason, so the ACK was counted
-            # rejected and consumed for good. Hold it PENDING
-            # instead (Store.add_pending_ack), re-judged on
-            # later passes by _rejudge_pending_acks; it counts
-            # only when it resolves there.
-            store.add_pending_ack(
-                entry.get("incident_id"),
-                json.dumps(entry, sort_keys=True))
-            log.warning("bridge outbox: ack for %s judged"
-                        " before any sent_at exists; holding"
-                        " it pending for the retry",
-                        entry.get("incident_id"))
-            return True
-        if allow_defer and applied == "ack_rejected" \
-                and reason == "no bridge receipt on file":
-            deferred_acks.append((entry, line_start))
-            return True
-        if not allow_defer and applied == "ack_rejected" \
-                and reason == "no bridge receipt on file":
-            # Round-9 RT9-2: this judgement is a RE-judge (the
-            # end-of-pass deferred re-judge, or the tail entry)
-            # and the receipt STILL has not landed - e.g. it
-            # reaches the outbox in a LATER pass (bridge write
-            # latency across a pass boundary). The N3 deferral
-            # is pass-scoped and the RT8-1 pend triggered only
-            # on the not-after reason, so this rejection was
-            # counted final here and the line consumed; when
-            # the receipt landed in the next pass the genuine
-            # ACK was gone for good. _ack_not_yet_final already
-            # classifies the no-receipt reason as not-yet-final
-            # for rows already pending; a first judgement now
-            # gets the same discipline - hold it PENDING
-            # (Store.add_pending_ack), re-judged on later
-            # passes by _rejudge_pending_acks, resolving
-            # exactly once when the receipt attests and
-            # expiring uncounted at the bound or ladder
-            # completion.
-            store.add_pending_ack(
-                entry.get("incident_id"),
-                json.dumps(entry, sort_keys=True))
-            log.warning("bridge outbox: ack for %s still has"
-                        " no bridge receipt at the re-judge;"
-                        " holding it pending for a later pass",
-                        entry.get("incident_id"))
+                and _ack_not_yet_final(store, entry, reason):
+            # Structural round: a not-yet-final judgement is
+            # written as a durable provisional row IMMEDIATELY
+            # (committed before the cursor passes this line,
+            # Sol C4); the unified driver re-judges it at the
+            # end of this pass and every later pass. There is
+            # one code path for "not final yet", whether the
+            # wait lasts zero passes or twenty-one.
+            store.add_provisional(
+                entry.get("incident_id"), "ack", entry,
+                _ack_missing(store, entry))
+            log.warning("bridge outbox: ack for %s is not yet"
+                        " final (%s); holding it as a"
+                        " provisional judgement",
+                        entry.get("incident_id"), reason)
             return True
         if applied == "ack":
             result["acks"] += 1
@@ -865,12 +762,11 @@ def consume_bridge_outbox(store, path, registration=None):
             log.warning("bridge outbox: skipping non-JSON line")
             consumed = line_end
             continue
-        if not apply_entry(entry, line_start=consumed):
+        if not apply_entry(entry):
             stopped = True
             break
         consumed = line_end
     new_offset = offset + consumed
-    tail_stopped = False
     if tail and not stopped:
         # Round-5 minor: the torn final line used to be held
         # until the NEXT line arrived - for a quiet bridge that
@@ -886,54 +782,9 @@ def consume_bridge_outbox(store, path, registration=None):
         except ValueError:
             entry = None
         if isinstance(entry, dict):
-            if apply_entry(entry, allow_defer=False):
+            if apply_entry(entry):
                 new_offset = len(raw)
-            else:
-                # Round-7 S2-R7-1: a transient tail failure did
-                # not set `stopped`, so the deferred re-judge
-                # below ran anyway - before the tail receipt the
-                # ACK was waiting for had been recorded - and
-                # the rejection was counted final. A transient
-                # tail failure now counts as a stop for the
-                # re-judge (the tail itself stays unconsumed:
-                # new_offset was not advanced past it).
-                tail_stopped = True
-    # Round-7 S2-R7-2: re-check pending receipts before the
-    # deferred re-judge, on every pass (even a stopped one -
-    # attestation is store-side and cursor-independent).
-    _attest_pending_receipts(store, result)
-    if deferred_acks and (stopped or tail_stopped):
-        # Round-7 S2-R7-1: the pass did not complete - a later
-        # entry stopped it, or the tail entry failed
-        # transiently. Round 6 abandoned the deferrals in both
-        # shapes: on an early stop the re-judge never ran and
-        # the cursor had already passed the ACK lines, so a
-        # genuine ACK was counted in NO pass and never re-read;
-        # on a tail failure the re-judge ran and rejected the
-        # ACK before its receipt landed. Hold the cursor at the
-        # earliest deferred ACK line instead: the remainder of
-        # the pass is re-read next consume, where the ACK
-        # defers and re-judges again. Replays are safe: receipt
-        # rows are deduped at the store and ACKs are first-wins.
-        new_offset = offset + min(
-            line_start for _entry, line_start in deferred_acks)
-    elif deferred_acks:
-        # Round-6 N3: re-judge the deferred ACKs now that every
-        # receipt in this pass (including a complete tail line)
-        # is on file. A transient failure here rolls the cursor
-        # back to the first unretried ACK line, so it is retried
-        # next consume like any other transient entry.
-        for entry, line_start in deferred_acks:
-            if not apply_entry(entry, allow_defer=False):
-                new_offset = offset + line_start
-                stopped = True
-                break
-    # Round-8 RT8-1: re-judge ACKs held pending for a missing
-    # sent_at, after the pending receipts above - a receipt
-    # attested this pass can satisfy a pending ACK in the same
-    # pass. Store-side like the attestation, so it also runs
-    # on a stopped pass.
-    _rejudge_pending_acks(store, result, registration)
+    _rejudge_provisional(store, result, registration)
     store.set_cursor("bridge_outbox_cursor", json.dumps(
         {"inode": inode, "offset": new_offset, "size": len(raw),
          "tail": hashlib.sha256(
@@ -1411,7 +1262,7 @@ def main():
                                            registration)
         except Exception:
             log.exception("bridge intake failed, continuing")
-            intake = {"acks": 0, "receipts": 0, "acks_rejected": 0}
+            intake = _new_intake_result()
             failed = True
         try:
             actions = eng.tick()

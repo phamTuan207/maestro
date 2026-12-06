@@ -8,6 +8,7 @@ rule and durable escalation state from the G1.1 agreement draft
 
 import fcntl
 import hashlib
+import json
 import re
 import sqlite3
 import time
@@ -194,6 +195,19 @@ CREATE TABLE IF NOT EXISTS pending_acks (
   passes INTEGER NOT NULL DEFAULT 0,
   UNIQUE (incident_id, entry)
 );
+CREATE TABLE IF NOT EXISTS provisional_judgements (
+  id INTEGER PRIMARY KEY,
+  incident_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  payload_digest TEXT NOT NULL,
+  missing TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'waiting',
+  passes INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  last_judged TEXT NOT NULL,
+  UNIQUE (incident_id, kind, payload_digest)
+);
 CREATE TABLE IF NOT EXISTS cursor (
   key TEXT PRIMARY KEY,
   value TEXT
@@ -306,6 +320,7 @@ class Store:
                 self.conn.executescript(SCHEMA)
                 self.conn.commit()
                 self._migrate_attempt_unique()
+                self._migrate_pending_tables()
                 self._repair_legacy_timestamps_if_needed()
                 break
             except sqlite3.OperationalError:
@@ -463,6 +478,66 @@ class Store:
                 "INSERT INTO incidents (%s) SELECT %s FROM"
                 " incidents_old" % (collist, collist))
             self.conn.execute("DROP TABLE incidents_old")
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def _migrate_pending_tables(self):
+        """Structural round: migrate legacy `pending_receipts` and
+        `pending_acks` rows into `provisional_judgements` and drop
+        the legacy tables.
+
+        The migration is 1:1 and atomic, carries payload and pass
+        count (no row gets a fresh bound, none is dropped), and runs
+        on every open but is a no-op once the legacy tables are gone."""
+        tables = {
+            row["name"]
+            for row in self.conn.execute(
+                "SELECT name FROM sqlite_master"
+                " WHERE type='table'"
+                " AND name IN ('pending_receipts','pending_acks')"
+            ).fetchall()
+        }
+        if not tables:
+            return
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            now = now_ts()
+            if "pending_receipts" in tables:
+                rows = self.conn.execute(
+                    "SELECT incident_id, at, passes FROM pending_receipts"
+                ).fetchall()
+                for row in rows:
+                    self._insert_provisional(
+                        row["incident_id"],
+                        "receipt",
+                        {"at": row["at"]},
+                        ["delivery"],
+                        passes=row["passes"],
+                        now=now,
+                    )
+            if "pending_acks" in tables:
+                rows = self.conn.execute(
+                    "SELECT incident_id, entry, passes FROM pending_acks"
+                ).fetchall()
+                for row in rows:
+                    try:
+                        payload = json.loads(row["entry"])
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    self._insert_provisional(
+                        row["incident_id"],
+                        "ack",
+                        payload,
+                        ["sent_at", "receipt"],
+                        passes=row["passes"],
+                        now=now,
+                    )
+            self.conn.execute("DROP TABLE IF EXISTS pending_receipts")
+            self.conn.execute("DROP TABLE IF EXISTS pending_acks")
             self.conn.commit()
         except Exception:
             self.conn.rollback()
@@ -749,6 +824,149 @@ class Store:
         row = cur.fetchone()
         return row["passes"] if row is not None else 0
 
+    def _insert_provisional(self, iid, kind, payload, missing, *,
+                            passes=0, now=None):
+        """Insert a `provisional_judgements` row (INSERT OR IGNORE on
+        the UNIQUE key) without committing."""
+        canonical_json = json.dumps(payload, sort_keys=True)
+        digest = hashlib.sha256(
+            (kind + "\n" + iid + "\n" + canonical_json).encode("utf-8")
+        ).hexdigest()
+        ts = now if now is not None else now_ts()
+        return self.conn.execute(
+            "INSERT OR IGNORE INTO provisional_judgements"
+            " (incident_id, kind, payload, payload_digest, missing,"
+            " state, passes, created_at, last_judged)"
+            " VALUES (?, ?, ?, ?, ?, 'waiting', ?, ?, ?)",
+            (iid, kind, canonical_json, digest,
+             json.dumps(list(missing)), passes, ts, ts),
+        )
+
+    def add_provisional(self, iid, kind, payload, missing):
+        """Structural round: record a provisional judgement in
+        `provisional_judgements`. Return True if inserted, False when
+        the UNIQUE key already existed (a replay never creates a second
+        row and never resets the age of an existing one)."""
+        cur = self._insert_provisional(iid, kind, payload, missing)
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def list_provisional(self, kind=None, state=None):
+        """Return provisional judgement rows ordered by id, optionally
+        filtered by kind and/or state."""
+        clauses = []
+        params = []
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if state is not None:
+            clauses.append("state = ?")
+            params.append(state)
+        sql = "SELECT * FROM provisional_judgements"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY id"
+        return self.conn.execute(sql, params).fetchall()
+
+    def drop_provisional(self, row_id):
+        """Delete a provisional judgement row by id."""
+        self.conn.execute(
+            "DELETE FROM provisional_judgements WHERE id = ?",
+            (row_id,),
+        )
+        self.conn.commit()
+
+    def update_provisional_missing(self, row_id, missing):
+        """Update the missing-evidence list and last_judged timestamp
+        for a provisional judgement row."""
+        self.conn.execute(
+            "UPDATE provisional_judgements"
+            " SET missing = ?, last_judged = ? WHERE id = ?",
+            (json.dumps(list(missing)), now_ts(), row_id),
+        )
+        self.conn.commit()
+
+    def age_provisional(self, row_id):
+        """Increment passes on a waiting provisional judgement and
+        return the new count, or None when the row is gone or not
+        waiting (unresolved rows never age)."""
+        self.conn.execute(
+            "UPDATE provisional_judgements"
+            " SET passes = passes + 1, last_judged = ?"
+            " WHERE id = ? AND state = 'waiting'",
+            (now_ts(), row_id),
+        )
+        self.conn.commit()
+        row = self.conn.execute(
+            "SELECT passes FROM provisional_judgements"
+            " WHERE id = ? AND state = 'waiting'",
+            (row_id,),
+        ).fetchone()
+        return row["passes"] if row is not None else None
+
+    def transition_provisional(self, row_id):
+        """Transition a waiting provisional judgement to 'unresolved'
+        (expiry is a transition, not a judgement: nothing is counted,
+        nothing is dropped)."""
+        self.conn.execute(
+            "UPDATE provisional_judgements SET state = 'unresolved'"
+            " WHERE id = ? AND state = 'waiting'",
+            (row_id,),
+        )
+        self.conn.commit()
+
+    def count_provisional(self, state=None):
+        """Return the number of provisional judgement rows, optionally
+        filtered by state."""
+        if state is not None:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM provisional_judgements"
+                " WHERE state = ?",
+                (state,),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM provisional_judgements"
+            ).fetchone()
+        return int(row[0])
+
+    def attest_provisional_receipt(self, row_id, iid, at):
+        """Structural round: atomically resolve one provisional receipt
+        row. The judgement effect and the provisional row's deletion
+        commit together or not at all."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self.has_attested_delivery(iid):
+                self.conn.rollback()
+                return "no_delivery"
+            existing = self.conn.execute(
+                "SELECT 1 FROM deliveries"
+                " WHERE incident_id = ? AND kind = 'receipt'"
+                " AND at IS ? AND detail IS NULL LIMIT 1",
+                (iid, at),
+            ).fetchone()
+            if existing is not None:
+                self.conn.execute(
+                    "DELETE FROM provisional_judgements WHERE id = ?",
+                    (row_id,),
+                )
+                self.conn.commit()
+                return "already"
+            self.conn.execute(
+                "INSERT INTO deliveries (incident_id, kind, at, detail)"
+                " VALUES (?, 'receipt', ?, NULL)",
+                (iid, at),
+            )
+            self.conn.execute(
+                "DELETE FROM provisional_judgements WHERE id = ?",
+                (row_id,),
+            )
+            self.conn.commit()
+            return "recorded"
+        except Exception:
+            self.conn.rollback()
+            raise
+
     def record_ack(self, iid, *, text, chat_id, sender_id, sender_verified,
                    msg_ts, replied_to_id=None):
         """Apply the five-condition ACK match rule (draft section 3).
@@ -827,40 +1045,29 @@ class Store:
         msg_ts = normalize_ts(msg_ts)
         sent_dt = _parse_iso(inc["sent_at"]) if inc["sent_at"] \
             else None
-        # Round-9 RT9-1: the timing comparison is against the
-        # delivery the ACK answered, not the sent_at stamp
-        # alone. In the send-then-crash window the stamp is
-        # written by the RETRY tick, wall-clock after any
-        # genuine ACK that answered the original send; round
-        # 8's pending-ACK re-judge compared the ACK against
-        # that later stamp and finally rejected it, so the
-        # incident stayed open forever. An attested receipt's
-        # own timestamp is when the bridge saw the delivery
-        # the ACK answered, so the bar is the EARLIER of the
-        # stamp and the earliest attested receipt time. The
-        # gate does not weaken: acceptance still requires an
-        # attested delivery at or before the ACK (the stamp,
-        # or a receipt attesting one) AND a receipt on file
-        # (checked below) - an ACK predating BOTH is still
-        # rejected, and a receipt row exists only against a
-        # real delivery row (round-6 N2 intake), so no
-        # unattested timestamp can lower the bar.
-        bar_dt = sent_dt
+        # Structural round (Sol Q1 ruling + coordinator ruling on
+        # S2-R10-1, 2026-12-06): a bridge receipt's `at` is the
+        # bridge-verified delivery time; the engine corroborates a
+        # receipt by delivery-row existence, never by its own stamp
+        # alone, because the stamp is written after send and is
+        # exactly what the send-then-crash window loses. Therefore
+        # when a receipt is on file the bar is the earliest attested
+        # receipt time ALONE and the stamp serves only the delivery
+        # half of the gate (a parseable stamp must exist); only
+        # bridge-attested delivery timestamps lower the bar; engine
+        # stamps never do. Whether a "not after" rejection judged
+        # against this bar is FINAL is the caller's concern
+        # (engine._ack_not_yet_final): an earlier receipt can still
+        # arrive and lower the bar further, so this function only
+        # reports the verdict against current evidence.
         receipt_at = self.delivery_time_any(iid, "receipt")
-        if receipt_at is not None:
-            receipt_dt = _parse_iso(receipt_at)
-            if receipt_dt is not None and (
-                    bar_dt is None or receipt_dt < bar_dt):
-                bar_dt = receipt_dt
-        if bar_dt is None or msg_ts is None \
-                or parse_ts(msg_ts) < bar_dt:
+        receipt_dt = _parse_iso(receipt_at) if receipt_at else None
+        if msg_ts is None or sent_dt is None:
             return done("invalid", "ack not after sent_at")
-        # Coordinator ACK gate call (2026-12-06): the any-stage
-        # sent_at stamp stands, but the gate must not weaken -
-        # an ACK also requires a bridge receipt on file for the
-        # incident; the receipt is the proof of actual delivery.
-        if not self.delivery_exists(iid, "receipt"):
+        if receipt_dt is None:
             return done("invalid", "no bridge receipt on file")
+        if parse_ts(msg_ts) < receipt_dt:
+            return done("invalid", "ack not after sent_at")
         if inc["status"] != "open" or inc["green_at"] or inc["superseded_by"]:
             return done("late", "incident no longer open")
         remind_due = fmt_ts(parse_ts(msg_ts) + timedelta(seconds=600))
