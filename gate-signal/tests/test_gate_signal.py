@@ -1292,6 +1292,110 @@ class GateSignalTest(unittest.TestCase):
             inc2["id"], "escalate",
             "due:" + ts(60) + ":undeliverable"))
 
+    def test_m4_lookup_results_validated_and_guarded(self):
+        # Round-4 M4: resolve() returned a RegistrationSource
+        # lookup result completely unguarded - None raised
+        # TypeError at the ingest unpack, a bare string unpacked
+        # into single characters, a dict with an int author /
+        # list chat stored coerced or raised at insert, and a
+        # raising callable raised straight out of ingest. The
+        # lookup path is now validated like every other path:
+        # malformed resolves to unregistered, the red is still
+        # recorded.
+        st = self.make_store()
+
+        class Source:
+            def __init__(self, result):
+                self.result = result
+
+            def lookup(self, repo_id, pr):
+                if isinstance(self.result, Exception):
+                    raise self.result
+                return self.result
+
+        bad_results = [None, "ab",
+                       {"author": 123, "target_chat": ["x"]},
+                       {"author": "momo", "target_chat": ["x"]},
+                       RuntimeError("source exploded"),
+                       ("momo", ["x"]), 42]
+        for i, bad in enumerate(bad_results):
+            with self.subTest(result=repr(bad)):
+                result = receiver.ingest(
+                    st, make_event(pr=3000 + i,
+                                   provider_id=60 + i),
+                    REQUIRED, Source(bad), now=T0)
+                self.assertEqual(result["status"], "created")
+                self.assertIsNone(result["incident"]["author"])
+                self.assertIsNone(
+                    result["incident"]["target_chat"])
+        # A raising mapping callable is contained the same way.
+        raising = registration_mod.MappingRegistrationSource(
+            lambda repo_id, pr: 1 / 0)
+        result = receiver.ingest(
+            st, make_event(pr=3100, provider_id=70), REQUIRED,
+            raising, now=T0)
+        self.assertEqual(result["status"], "created")
+        self.assertIsNone(result["incident"]["author"])
+        # A well-formed lookup result still passes through.
+        good = receiver.ingest(
+            st, make_event(pr=3101, provider_id=71), REQUIRED,
+            Source(("momo", "momo-main")), now=T0)
+        self.assertEqual(good["incident"]["author"], "momo")
+        self.assertEqual(good["incident"]["target_chat"],
+                         "momo-main")
+
+    def test_m5_deleted_or_corrupt_registration_file_revokes(self):
+        # Round-4 M5: deleting (or corrupting) the registration
+        # file after a successful load used to pin the stale
+        # in-memory map forever - _mtime was set BEFORE the
+        # read, and a stat failure returned with the map
+        # untouched - so revocation-by-deletion never revoked
+        # and the former author kept ACK power. A failed load
+        # now clears the map; a fixed file heals on next lookup.
+        reg_file = self.scratch / "registration-revoke.json"
+        source = registration_mod.JsonFileRegistrationSource(
+            reg_file)
+        stamp = [1700000000]
+
+        def write(text):
+            reg_file.write_text(text, encoding="utf-8")
+            stamp[0] += 10
+            os.utime(reg_file, (stamp[0], stamp[0]))
+
+        write(json.dumps({"%d:1372" % REPO_ID:
+                          {"author": "momo",
+                           "target_chat": "momo-main"}}))
+        self.assertEqual(source.lookup(REPO_ID, 1372),
+                         ("momo", "momo-main"))
+        reg_file.unlink()
+        self.assertEqual(source.lookup(REPO_ID, 1372),
+                         (None, None))
+        write("{not json")
+        self.assertEqual(source.lookup(REPO_ID, 1372),
+                         (None, None))
+        write(json.dumps({"%d:1372" % REPO_ID:
+                          {"author": "mallory",
+                           "target_chat": "mallory-main"}}))
+        self.assertEqual(source.lookup(REPO_ID, 1372),
+                         ("mallory", "mallory-main"))
+
+    def test_m6_chat_without_author_is_unregistered(self):
+        # Round-4 M6: an entry with a target_chat but no author
+        # passed validation - deliverable (the send stage needs
+        # only the chat) but un-ACKable forever (record_ack
+        # requires the author). The pair is unregistered now.
+        st = self.make_store()
+        result = receiver.ingest(
+            st, make_event(), REQUIRED,
+            {(REPO_ID, 1372): {"target_chat": "momo-main"}},
+            now=T0)
+        self.assertEqual(result["status"], "created")
+        self.assertIsNone(result["incident"]["author"])
+        self.assertIsNone(result["incident"]["target_chat"])
+        author, chat = registration_mod.clean_entry(
+            {"author": None, "target_chat": "chat-x"})
+        self.assertEqual((author, chat), (None, None))
+
     def test_me_poller_main_once(self):
         # Round-2 M-E: the production entry point itself - flock,
         # token, registration wiring, cycle + intake + tick - runs

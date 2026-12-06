@@ -16,10 +16,14 @@ for it and keeps escalating internally).
 
 Error semantics (coordinator ruling 2026-12-06, fix round 3):
 - A misconfigured registration file fails LOUD: an error is
-  logged on every load failure (including a missing file), both
-  mains print a startup warning when the configured file is
-  broken, and incidents resolve to undeliverable until it is
-  fixed - never a silent degrade.
+  logged on every read/parse failure and once per disappearance
+  episode for a missing file, both mains print a startup
+  warning when the configured file is broken, and incidents
+  resolve to undeliverable until it is fixed - never a silent
+  degrade. A deleted or corrupt file also CLEARS the in-memory
+  map (fix M5, round 4): serving the stale map would defeat
+  revocation-by-deletion and leave the former author with ACK
+  power indefinitely.
 - One malformed entry loses only that PR's registration: entries
   are validated (an object with string-or-None author and
   target_chat) and a bad one is logged and dropped at load or
@@ -60,7 +64,53 @@ def clean_entry(found, where="registration"):
         author = None
     if chat is not None and not chat.strip():
         chat = None
+    if author is None and chat is not None:
+        # Fix M6 (round 4): a chat with no author is deliverable
+        # (the send stage needs only target_chat) but can never
+        # be ACKed (record_ack requires the author), so the
+        # incident would escalate forever despite delivery. The
+        # pair is unregistered, not half-registered.
+        log.warning("%s has a target_chat but no author;"
+                    " treating the entry as unregistered", where)
+        chat = None
     return author, chat
+
+
+def _clean_lookup_result(found, where):
+    """Normalize a RegistrationSource.lookup result (fix M4,
+    round 4). The interface promises an (author, target_chat)
+    pair, but resolve() used to return the raw result unguarded:
+    a None raised TypeError at the caller's unpack, a bare
+    string unpacked into single characters, a dict with an int
+    author or a list chat stored coerced or raised at insert.
+    Anything malformed is logged and treated as unregistered."""
+    if found is None:
+        return None, None
+    if isinstance(found, dict):
+        try:
+            return clean_entry(found, where)
+        except ValueError as exc:
+            log.error("%s; treating the PR as unregistered", exc)
+            return None, None
+    if isinstance(found, (tuple, list)) and len(found) == 2:
+        author, chat = found
+        for name, value in (("author", author),
+                            ("target_chat", chat)):
+            if value is not None and not isinstance(value, str):
+                log.error("%s %s is not a string: %r; treating"
+                          " the PR as unregistered",
+                          where, name, value)
+                return None, None
+        if author is not None and not author.strip():
+            author = None
+        if chat is not None and not chat.strip():
+            chat = None
+        if author is None:
+            chat = None  # fix M6: no author, no deliverable chat
+        return author, chat
+    log.error("%s is not an (author, target_chat) pair: %r;"
+              " treating the PR as unregistered", where, found)
+    return None, None
 
 
 def resolve(registration, repo_id, pr):
@@ -69,11 +119,22 @@ def resolve(registration, repo_id, pr):
     Unknown stays (None, None). A malformed raw result is logged
     and treated as unregistered (fix M3) - it never raises into
     ingest, tick or ACK intake. Used at incident creation AND at
-    delivery time (fix M4 re-resolution)."""
+    delivery time (fix M4 re-resolution). Fix M4 (round 4): the
+    lookup path is guarded and validated exactly like the
+    mapping/callable path - a raising lookup or a malformed
+    result resolves to unregistered, never raises."""
     if registration is None:
         return None, None
     if hasattr(registration, "lookup"):
-        return registration.lookup(repo_id, pr)
+        try:
+            found = registration.lookup(repo_id, pr)
+        except Exception:
+            log.exception("registration lookup failed for %s:%s;"
+                          " treating the PR as unregistered",
+                          repo_id, pr)
+            return None, None
+        return _clean_lookup_result(
+            found, "registration for %s:%s" % (repo_id, pr))
     if callable(registration):
         found = registration(repo_id, pr)
     else:
@@ -114,10 +175,19 @@ class MappingRegistrationSource(RegistrationSource):
         self.source = source
 
     def lookup(self, repo_id, pr):
-        if callable(self.source):
-            found = self.source(repo_id, pr)
-        else:
-            found = self.source.get((repo_id, pr))
+        try:
+            if callable(self.source):
+                found = self.source(repo_id, pr)
+            else:
+                found = self.source.get((repo_id, pr))
+        except Exception:
+            # Fix M4 (round 4): the callable/.get call itself
+            # used to sit outside the guard, so a raising source
+            # raised straight out of ingest.
+            log.exception("registration source failed for %s:%s;"
+                          " treating the PR as unregistered",
+                          repo_id, pr)
+            return None, None
         if not found:
             return None, None
         try:
@@ -161,6 +231,25 @@ class JsonFileRegistrationSource(RegistrationSource):
         if not isinstance(data, dict):
             return ("registration file %s is not a JSON object"
                     % self.path)
+        bad = 0
+        for key, entry in data.items():
+            try:
+                author, _chat = clean_entry(
+                    entry, "registration %s" % key)
+            except ValueError:
+                bad += 1
+                continue
+            if isinstance(entry, dict) \
+                    and entry.get("target_chat") and author is None:
+                bad += 1  # chat without an author (fix M6)
+        if bad:
+            # Round-4 minor: startup used to validate the file
+            # but not its entries - a file of all-malformed
+            # entries passed with no warning at all.
+            return ("registration file %s contains %d malformed"
+                    " entr%s (dropped at load; those PRs resolve"
+                    " to undeliverable)"
+                    % (self.path, bad, "y" if bad == 1 else "ies"))
         return None
 
     def _load(self):
@@ -170,25 +259,35 @@ class JsonFileRegistrationSource(RegistrationSource):
             # Fix M2 (round 3): a missing file used to return
             # silently, so a misconfigured path degraded every
             # incident to undeliverable with no signal anywhere.
+            # Fix M5 (round 4): it also CLEARS the in-memory
+            # map - serving the stale map forever meant deleting
+            # the file (the natural revocation) never revoked
+            # anything and the former author kept ACK power.
             if not self._stat_failed:
                 self._stat_failed = True
                 log.error(
                     "registration file %s is missing or unreadable;"
                     " registrations resolve to undeliverable until"
                     " it appears", self.path)
+            self._map = {}
+            self._mtime = None
             return
         self._stat_failed = False
         if mtime == self._mtime:
             return
-        self._mtime = mtime
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            log.error("cannot read registration file %s", self.path)
+            log.error("cannot read registration file %s; serving"
+                      " no registrations until it is fixed",
+                      self.path)
+            self._map = {}
             return
         if not isinstance(data, dict):
-            log.error("registration file %s is not a JSON object",
-                      self.path)
+            log.error("registration file %s is not a JSON object;"
+                      " serving no registrations until it is"
+                      " fixed", self.path)
+            self._map = {}
             return
         cleaned = {}
         for key, entry in data.items():
@@ -203,6 +302,11 @@ class JsonFileRegistrationSource(RegistrationSource):
                 continue
             cleaned[key] = {"author": author, "target_chat": chat}
         self._map = cleaned
+        # Fix M5 (round 4): _mtime is set ONLY after a successful
+        # load - the old code set it before the read, so a failed
+        # read pinned the stale map until the next write changed
+        # the mtime again.
+        self._mtime = mtime
 
     def lookup(self, repo_id, pr):
         self._load()
