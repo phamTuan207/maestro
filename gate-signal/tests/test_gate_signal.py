@@ -723,6 +723,71 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual([a["kind"] for a in actions], ["send"])
         self.assertEqual(actions[0]["target_chat"], "momo-main")
 
+    def test_m2_missing_registration_file_fails_loud(self):
+        # Round-3 M2 (ruling 2026-12-06): a configured registration
+        # file that is missing used to degrade silently - the JSON
+        # source returned without a log line, neither main warned
+        # (the warning covered only the null source), and every
+        # incident was quietly undeliverable. Now the load failure
+        # is logged, startup_problem() names it for the mains'
+        # loud warning, and lookups still resolve (to None).
+        missing = self.scratch / "no-such-registration.json"
+        source = registration_mod.JsonFileRegistrationSource(missing)
+        self.assertIsNotNone(source.startup_problem())
+        with self.assertLogs("gate-signal.registration",
+                             level="ERROR"):
+            self.assertEqual(source.lookup(REPO_ID, 1372),
+                             (None, None))
+        with mock.patch.dict(
+                os.environ,
+                {"GATE_SIGNAL_REGISTRATION_FILE": str(missing)}):
+            with self.assertLogs("gate-signal.registration",
+                                 level="ERROR"):
+                defaulted = registration_mod.default_registration()
+        self.assertIsInstance(
+            defaulted, registration_mod.JsonFileRegistrationSource)
+
+    def test_m3_malformed_registration_entry_skips_only_that_pr(self):
+        # Round-3 M3 (ruling 2026-12-06): one malformed entry used
+        # to lose the red for its PR on both lanes - a string entry
+        # raised AttributeError out of ingest, a list target_chat
+        # raised sqlite InterfaceError at insert, an int author
+        # was stored coerced and no ACK could ever match. Now the
+        # entry loses only its own registration; every red is
+        # still recorded.
+        st = self.make_store()
+        reg_file = self.scratch / "registration-mixed.json"
+        reg_file.write_text(json.dumps({
+            "%d:1372" % REPO_ID: {"author": "momo",
+                                  "target_chat": "momo-main"},
+            "%d:2002" % REPO_ID: "momo",
+            "%d:2003" % REPO_ID: {"author": "x",
+                                  "target_chat": ["a", "list"]},
+            "%d:2004" % REPO_ID: {"author": 123,
+                                  "target_chat": "chat"},
+        }), encoding="utf-8")
+        source = registration_mod.JsonFileRegistrationSource(reg_file)
+        good = receiver.ingest(st, make_event(), REQUIRED, source,
+                               now=T0)
+        self.assertEqual(good["status"], "created")
+        self.assertEqual(good["incident"]["author"], "momo")
+        for pr in (2002, 2003, 2004):
+            with self.subTest(pr=pr):
+                result = receiver.ingest(
+                    st, make_event(pr=pr, provider_id=50 + pr),
+                    REQUIRED, source, now=T0)
+                self.assertEqual(result["status"], "created")
+                self.assertIsNone(result["incident"]["author"])
+                self.assertIsNone(result["incident"]["target_chat"])
+        self.assertEqual(st.count_incidents(), 4)
+        # The raw-mapping path (receiver._registration) validates
+        # the same way instead of raising.
+        via_map = receiver.ingest(
+            st, make_event(pr=2005, provider_id=99), REQUIRED,
+            {(REPO_ID, 2005): "momo"}, now=T0)
+        self.assertEqual(via_map["status"], "created")
+        self.assertIsNone(via_map["incident"]["author"])
+
     def test_me_poller_main_once(self):
         # Round-2 M-E: the production entry point itself - flock,
         # token, registration wiring, cycle + intake + tick - runs

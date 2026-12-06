@@ -714,6 +714,12 @@ def main():
         print("WARNING: no registration source configured (env"
               " GATE_SIGNAL_REGISTRATION_FILE); incidents will be"
               " recorded but UNDELIVERABLE (fix RB2)")
+    problem = getattr(registration, "startup_problem", None)
+    if problem is not None and problem():
+        # Fix M2 (round 3): a configured-but-broken registration
+        # file fails loud at startup, never a silent degrade.
+        print("WARNING: %s; incidents will be recorded but"
+              " UNDELIVERABLE until it is fixed" % problem())
     eng = engine_mod.Engine(store)
     outbox = args.bridge_outbox or str(
         Path(args.db).parent / "bridge-outbox.jsonl")

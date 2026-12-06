@@ -95,7 +95,15 @@ def _registration(registration, repo_id, pr):
     """Resolve (author, target_chat) through the registration
     source (fix RB2, round 2): a RegistrationSource, a callable, or
     a plain mapping. Unknown stays (None, None): the incident is
-    recorded but undeliverable, never silently dropped."""
+    recorded but undeliverable, never silently dropped.
+
+    Fix M3 (round 3): a raw mapping/callable result is validated
+    like a file entry - a malformed one (a bare string, a
+    list-typed chat, an int author) used to raise out of ingest
+    (AttributeError, sqlite InterfaceError) or store a coerced
+    author no ACK could ever match, losing the red on both lanes.
+    It now logs and resolves to unregistered: the incident is
+    still recorded."""
     if registration is None:
         return None, None
     if hasattr(registration, "lookup"):
@@ -106,7 +114,12 @@ def _registration(registration, repo_id, pr):
         found = registration.get((repo_id, pr))
     if not found:
         return None, None
-    return found.get("author"), found.get("target_chat")
+    try:
+        return registration_mod.clean_entry(
+            found, "registration for %s:%s" % (repo_id, pr))
+    except ValueError as exc:
+        log.error("%s; treating the PR as unregistered", exc)
+        return None, None
 
 
 def validate_event(event):
@@ -463,6 +476,13 @@ def main():
         print("WARNING: no registration source configured (env"
               " GATE_SIGNAL_REGISTRATION_FILE); incidents will be"
               " recorded but UNDELIVERABLE (fix RB2)", file=sys.stderr)
+    problem = getattr(registration, "startup_problem", None)
+    if problem is not None and problem():
+        # Fix M2 (round 3): a configured-but-broken registration
+        # file fails loud at startup, never a silent degrade.
+        print("WARNING: %s; incidents will be recorded but"
+              " UNDELIVERABLE until it is fixed" % problem(),
+              file=sys.stderr)
     server = ThreadingHTTPServer(
         (args.host, args.port),
         make_handler(store, required_checks, registration, secret=secret))
