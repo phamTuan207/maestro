@@ -48,7 +48,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import engine as engine_mod
@@ -414,7 +414,11 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
     """One reconciliation cycle. repos: [{'id': int, 'full_name': str}].
 
     clock, when given, is a zero-arg callable returning the cycle end
-    timestamp (tests use it to simulate a slow cycle, fix M19).
+    timestamp (tests use it to simulate a slow cycle, fix M19). It is
+    a test seam only: production measures the real wall clock
+    (fix M-D, round 2 - with clock=None the old code set the end
+    equal to the start, so the M19 investigation could never fire
+    in production).
     """
     now = store_mod.coerce_ts(now)
     start_dt = store_mod.parse_ts(now)
@@ -489,7 +493,8 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
         store.set_cursor("last_poll:%s" % repo["id"], now)
     summary["requests"] = client.calls - start_calls
     summary["charged"] = store.count_requests_total() - charged_before
-    end_dt = store_mod.parse_ts(clock()) if clock else start_dt
+    end_dt = store_mod.parse_ts(clock()) if clock \
+        else datetime.now(timezone.utc)
     for repo in repos:
         store.set_cursor(
             "last_cycle:%s" % repo["id"],

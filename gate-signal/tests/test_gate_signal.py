@@ -995,6 +995,21 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(investigations[0]["range_start"], T0)
         self.assertEqual(investigations[0]["range_end"], ts(700))
 
+    def test_md_m19_fires_with_real_clock(self):
+        # Round-2 M-D: poller.main never passes a clock, and the old
+        # code then measured an elapsed of exactly 0, so the M19
+        # slow-cycle investigation was dead in production. With the
+        # threshold forced to 0 and no clock injected, a real cycle
+        # must open the investigation.
+        st = self.make_store()
+        client = FakeClient(repo_routes([pr_obj(1372)]))
+        with mock.patch.object(poller, "MAX_CYCLE_SECONDS", 0):
+            summary = poller.poll_cycle(
+                st, client, [{"id": REPO_ID, "full_name": REPO}], T0,
+                REGISTRATION)
+        self.assertTrue(summary["investigation"])
+        self.assertEqual(len(st.list_investigations()), 1)
+
     def test_m7_bridge_outbox_intake(self):
         # Fix M7/B3 driver intake: ACK and receipt entries from the
         # bridge outbox are applied once, durably.
