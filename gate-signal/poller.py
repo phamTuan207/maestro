@@ -62,6 +62,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -858,16 +859,31 @@ def main():
                         help="bridge outbox JSONL (default: next to the db)")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
+    # Round-4 minor: resolve symlinks once so the db, its lock
+    # and the default outbox all name the same real files.
+    args.db = os.path.realpath(args.db)
     logging.basicConfig(level=logging.INFO)
-    token = get_token()
-    if not token:
-        print("UNVERIFIED live polling: no GITHUB_TOKEN/GH_TOKEN and"
-              " `gh auth token` yielded nothing")
-        return 2
+    # Fix M10 (round 4): --repo specs are validated HERE, where
+    # argparse owns CLI-shape errors - a malformed spec used to
+    # pass parsing and raise an uncaught ValueError from int()
+    # below, killing the driver with a traceback.
     repos = []
     for spec in args.repo:
-        repo_id, _, full = spec.partition("=")
-        repos.append({"id": int(repo_id), "full_name": full})
+        repo_id, sep, full = spec.partition("=")
+        try:
+            repo_id = int(repo_id)
+        except ValueError:
+            repo_id = None
+        if not sep or repo_id is None or not full:
+            parser.error("--repo must be ID=owner/name, got %r"
+                         % spec)
+        repos.append({"id": repo_id, "full_name": full})
+    # Fix M10 (round 4): the token check used to return 2 BEFORE
+    # the store, lock, registration and engine were even built,
+    # so a token-less run did NO local work at all - no outbox
+    # intake, no tick - although neither needs the network. The
+    # check now happens after one intake + tick pass (below).
+    token = get_token()
     # Round-3 minor: a bare --db filename has dirname "" and
     # makedirs("") raised; only create a directory when named.
     _db_dir = os.path.dirname(args.db)
@@ -879,22 +895,31 @@ def main():
     try:
         fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        # Round-4 minors: diagnostics go to stderr (as in
+        # engine.main), the lock handle is closed, and the exit
+        # code matches engine.main's lock refusal (3).
         print("another gate-signal poller holds %s.lock; exiting"
-              % args.db)
-        return 2
+              % args.db, file=sys.stderr)
+        lock_handle.close()
+        return 3
     store = store_mod.Store(args.db)
-    client = GitHubClient(store, token)
+    client = GitHubClient(store, token) if token else None
     registration = registration_mod.default_registration()
     if isinstance(registration, registration_mod.NullRegistrationSource):
         print("WARNING: no registration source configured (env"
               " GATE_SIGNAL_REGISTRATION_FILE); incidents will be"
-              " recorded but UNDELIVERABLE (fix RB2)")
-    problem = getattr(registration, "startup_problem", None)
-    if problem is not None and problem():
+              " recorded but UNDELIVERABLE (fix RB2)",
+              file=sys.stderr)
+    # Round-4 minor: startup_problem() is called ONCE (it logs
+    # and re-reads the file; the old code called it twice).
+    problem = registration.startup_problem() \
+        if hasattr(registration, "startup_problem") else None
+    if problem:
         # Fix M2 (round 3): a configured-but-broken registration
         # file fails loud at startup, never a silent degrade.
         print("WARNING: %s; incidents will be recorded but"
-              " UNDELIVERABLE until it is fixed" % problem())
+              " UNDELIVERABLE until it is fixed" % problem,
+              file=sys.stderr)
     eng = engine_mod.Engine(store, registration=registration)
     outbox = args.bridge_outbox or str(
         Path(args.db).parent / "bridge-outbox.jsonl")
@@ -903,11 +928,13 @@ def main():
         # cycle, intake or tick is logged and the driver lives on;
         # the old loop died on the first exception anywhere.
         summary = None
-        try:
-            summary = poll_cycle(store, client, repos,
-                                 store_mod.now_ts(), registration)
-        except Exception:
-            log.exception("poll cycle failed, driver continuing")
+        if client is not None:
+            try:
+                summary = poll_cycle(store, client, repos,
+                                     store_mod.now_ts(), registration)
+            except Exception:
+                log.exception("poll cycle failed, driver continuing")
+        poll_failed = summary is None
         # Fix M6 (round 3): intake + tick run even when the poll
         # failed. They used to sit inside `if summary is not None`,
         # so every failed cycle skipped the tick - and the tick
@@ -922,26 +949,44 @@ def main():
             log.exception("bridge intake failed, continuing")
             intake = {"acks": 0, "receipts": 0}
             intake_failed = True
+        # Fix M9 (round 4): a failed tick is a failure - the old
+        # code defaulted tick_actions to 0 and --once returned 0,
+        # so a supervisor saw success while the escalation
+        # ladder was down.
+        tick_failed = False
         try:
             tick_actions = len(eng.tick())
         except Exception:
             log.exception("escalation tick failed, continuing")
             tick_actions = 0
-        if summary is not None:
-            summary["intake"] = intake
-            summary["tick_actions"] = tick_actions
-            # Round-3 minor: undeliverable firings are counted in
-            # the summary, not only in the log.
-            summary["undeliverable"] = eng.last_undeliverable
-            print(json.dumps(summary))
+            tick_failed = True
+        if poll_failed:
+            # Fix M9 (round 4): a summary is printed on EVERY
+            # pass, poll failure included - the old code printed
+            # nothing when the cycle raised, so the one run a
+            # supervisor inspects had no machine-readable record.
+            summary = {"poll_error": True}
+        summary["intake"] = intake
+        summary["tick_actions"] = tick_actions
+        # Round-3 minor: undeliverable firings are counted in
+        # the summary, not only in the log.
+        summary["undeliverable"] = eng.last_undeliverable
+        print(json.dumps(summary))
+        if not token:
+            print("UNVERIFIED live polling: no GITHUB_TOKEN/"
+                  "GH_TOKEN and `gh auth token` yielded nothing;"
+                  " ran intake + tick once, polling skipped",
+                  file=sys.stderr)
+            lock_handle.close()
+            return 2
         if args.once:
             # Round-3 minor: an intake failure is a failure - the
             # old code defaulted the intake summary and returned 0
             # while ACK intake was broken, so a supervisor saw
             # success.
             lock_handle.close()
-            return 0 if summary is not None and not intake_failed \
-                else 1
+            return 0 if not poll_failed and not intake_failed \
+                and not tick_failed else 1
         time.sleep(args.interval)
 
 

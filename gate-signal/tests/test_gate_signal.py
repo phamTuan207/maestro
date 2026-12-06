@@ -1467,6 +1467,97 @@ class GateSignalTest(unittest.TestCase):
             handle.close()
         self.assertEqual(rc, 3)
 
+    def test_m9_tick_failure_fails_once(self):
+        # Round-4 M9: when eng.tick() raised, poller.main
+        # defaulted tick_actions to 0 and --once returned 0 -
+        # the supervisor saw success while the escalation
+        # ladder was down - and when the poll itself raised, no
+        # JSON summary was printed at all. A failed tick now
+        # fails --once, and a summary prints on every pass.
+        import contextlib
+        import io
+        routes = repo_routes([pr_obj(1372)])
+
+        class FakeGitHubClient(poller.GitHubClient):
+            def __init__(self, store_, token_):
+                self.fake = FakeClient(routes)
+
+            def get(self, url, etag=None):
+                return self.fake.get(url, etag)
+
+        db = str(self.scratch / "poller.db")
+        argv = ["poller", "--db", db, "--once", "--repo",
+                "%d=%s" % (REPO_ID, REPO)]
+        env = {"GITHUB_TOKEN": "tok",
+               "GATE_SIGNAL_REGISTRATION_FILE": "/nonexistent.json"}
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, env), \
+                mock.patch.object(poller, "GitHubClient",
+                                  FakeGitHubClient), \
+                mock.patch.object(engine_mod.Engine, "tick",
+                                  side_effect=RuntimeError("down")), \
+                contextlib.redirect_stdout(out):
+            rc = poller.main()
+        self.assertEqual(rc, 1)
+        summary = json.loads(out.getvalue())
+        self.assertEqual(summary["tick_actions"], 0)
+        self.assertIn("intake", summary)
+
+    def test_m10_no_token_still_intakes_and_ticks(self):
+        # Round-4 M10: the token check returned 2 BEFORE the
+        # store/lock/engine were built, so a token-less run did
+        # no local work at all - pending outbox ACKs and due
+        # escalations stalled until a human restored the token,
+        # although neither needs the network. The pass now runs
+        # first; the exit code still reports the missing token.
+        import contextlib
+        import io
+        db = str(self.scratch / "poller.db")
+        st = store_mod.Store(db)
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 REGISTRATION, now=T0)
+        inc = result["incident"]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps({
+            "type": "receipt", "incident": inc["id"],
+            "stage": "send", "at": ts(30)}) + "\n",
+            encoding="utf-8")
+        st.close()
+        argv = ["poller", "--db", db, "--once", "--repo",
+                "%d=%s" % (REPO_ID, REPO)]
+        env = {"GATE_SIGNAL_REGISTRATION_FILE": "/nonexistent.json"}
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, env), \
+                mock.patch.object(poller, "get_token",
+                                  return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = poller.main()
+        self.assertEqual(rc, 2)
+        st2 = store_mod.Store(db)
+        # The receipt was consumed despite the missing token:
+        # intake ran, and the delivery row exists.
+        self.assertIsNotNone(st2.delivery_time_for(
+            inc["id"], "receipt", "send"))
+        st2.close()
+
+    def test_m10_malformed_repo_spec_is_usage_error(self):
+        # Round-4 M10: a malformed --repo spec passed parsing
+        # and raised an uncaught ValueError from int() deep in
+        # main (traceback, dead driver). argparse now owns the
+        # shape: clean usage error, exit 2, no traceback.
+        import contextlib
+        import io
+        for spec in ("not-a-spec", "abc=owner/name", "123="):
+            with self.subTest(spec=spec):
+                argv = ["poller", "--db", str(self.scratch / "x.db"),
+                        "--once", "--repo", spec]
+                with mock.patch.object(sys, "argv", argv), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as cm:
+                        poller.main()
+                self.assertEqual(cm.exception.code, 2)
+
     def test_mb_poller_main_survives_cycle_failure(self):
         # Round-2 M-B: a client that raises on every call must not
         # kill the driver. EXPECTATION CHANGED in round 3 (named):
