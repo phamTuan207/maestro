@@ -912,7 +912,14 @@ class Engine:
             fields = {"stage": "done", "next_action_due": None}
         else:
             return
-        if delivered_at is not None and not inc.get("sent_at"):
+        if delivered_at is not None \
+                and not store_mod._parse_iso(inc.get("sent_at")
+                                             or ""):
+            # Round-6 n5: an UNPARSEABLE sent_at counts as
+            # unset for the stamp - the old truthiness check
+            # left a corrupted stamp ('garbage' is truthy) in
+            # place forever in-session, so the incident stayed
+            # un-ACKable until a reopen's repair cleared it.
             fields["sent_at"] = delivered_at
         self.store.update_incident(inc["id"], **fields)
 

@@ -1255,6 +1255,29 @@ class GateSignalTest(unittest.TestCase):
             msg_ts=ts(42))
         self.assertTrue(accepted, reason)
 
+    def test_n5_corrupt_sent_at_restamped_on_delivery(self):
+        # Round-6 n5 (MINOR, second half): _advance stamped
+        # sent_at only when the stored value was falsy, so a
+        # sent_at corrupted in-session (a truthy garbage
+        # string) was never re-stamped and the incident stayed
+        # un-ACKable until a reopen's repair cleared it. An
+        # unparseable stamp counts as unset now: the next real
+        # delivery re-stamps it.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        iid = inc["id"]
+        st.conn.execute(
+            "UPDATE incidents SET sent_at = 'garbage'"
+            " WHERE id = ?", (iid,))
+        st.conn.commit()
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append,
+                                coordinator_chat="coord-main")
+        actions = eng.tick(ts(30))
+        self.assertEqual([a["kind"] for a in actions], ["resend"])
+        inc = st.get_incident(iid)
+        self.assertEqual(inc["sent_at"], ts(30))
+
     def test_mb_heal_after_escalate_first_delivery(self):
         # Round-5 M-B companion pin: the incident's FIRST
         # successful delivery is the ESCALATE stage (the author
