@@ -311,6 +311,34 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(resolved["status"], "created")
         self.assertEqual(st.count_incidents(), 1)
 
+    def test_m14_concurrent_first_open_fresh_db(self):
+        # Round-3 M14: journal_mode=WAL ran BEFORE busy_timeout
+        # was set, so concurrent first-open of a fresh database
+        # raced the WAL switch without a busy timeout and failed
+        # with "database is locked" (~1 in 3 runs of 8 threads).
+        # The timeout is now set first; 8 threads x 5 rounds must
+        # all open cleanly.
+        import threading
+
+        for round_no in range(5):
+            path = self.scratch / ("fresh-%d.db" % round_no)
+            errors = []
+
+            def open_one():
+                try:
+                    Store(path).close()
+                except Exception as exc:  # noqa: BLE001 - collected
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=open_one)
+                       for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(errors, [],
+                             "round %d: %r" % (round_no, errors))
+
     def test_m11_two_prs_two_incidents(self):
         # Fix M11: one webhook payload naming two PRs yields one
         # incident per PR, not just the first.

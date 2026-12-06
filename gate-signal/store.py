@@ -175,8 +175,13 @@ class Store:
         # webhook lane and the poller lane can share one file.
         self.conn = sqlite3.connect(self.path, timeout=30)
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        # Fix M14 (round 3): busy_timeout BEFORE journal_mode -
+        # switching a fresh database to WAL needs an exclusive
+        # lock, and with the timeout set afterwards, concurrent
+        # first-open of a fresh DB failed with "database is
+        # locked" about a third of the time.
         self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
         self.conn.commit()
         self._migrate_attempt_unique()
