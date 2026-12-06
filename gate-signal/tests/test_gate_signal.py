@@ -1188,6 +1188,48 @@ class GateSignalTest(unittest.TestCase):
             sender_verified=True, msg_ts=ts(50))
         self.assertTrue(accepted, reason)
 
+    def test_b1_heal_after_undeliverable_send_keeps_ack(self):
+        # Round-4 B1 (BLOCKING): sent_at used to be stamped only
+        # by the SEND stage's advance. An incident born
+        # unregistered fires its send stage undeliverable - the
+        # stage advances but sent_at stays None - and when the
+        # registration later heals, the resend really delivers,
+        # yet record_ack rejects every ACK while sent_at is None:
+        # the incident could never be ACKed and paged backup
+        # every 300s forever. sent_at is now stamped on the
+        # first successful delivery of ANY stage.
+        st = self.make_store()
+        result = receiver.ingest(
+            st, make_event(), REQUIRED,
+            registration_mod.NullRegistrationSource(), now=T0)
+        self.assertEqual(result["status"], "created")
+        iid = result["incident"]["id"]
+        sent = []
+        eng = engine_mod.Engine(
+            st, sender=sent.append,
+            registration=registration_mod.MappingRegistrationSource(
+                {}))
+        # First tick: the send stage fires undeliverable.
+        self.assertEqual(eng.tick(T0), [])
+        self.assertEqual(sent, [])
+        inc = st.get_incident(iid)
+        self.assertEqual(inc["stage"], "resend")
+        self.assertIsNone(inc["sent_at"])
+        # The registration appears; the resend at +30s delivers.
+        eng.registration = \
+            registration_mod.MappingRegistrationSource(REGISTRATION)
+        actions = eng.tick(ts(30))
+        self.assertEqual([a["kind"] for a in actions], ["resend"])
+        inc = st.get_incident(iid)
+        self.assertEqual(inc["sent_at"], ts(30))
+        # And the author's ACK is accepted, closing the obligation.
+        accepted, reason = st.record_ack(
+            iid, text="ACK " + iid, chat_id="momo-main",
+            sender_id="momo", sender_verified=True, msg_ts=ts(42))
+        self.assertTrue(accepted, reason)
+        self.assertEqual(st.get_incident(iid)["owner_ack_at"],
+                         ts(42))
+
     def test_m5_blank_chat_targets_undeliverable(self):
         # Round-3 M5: an empty-string chat target (a set-but-empty
         # env var, or a blank registration entry) used to count as

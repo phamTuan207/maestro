@@ -22,10 +22,12 @@ that explicit event, never by the clock).
 Send semantics (fix M6, reversed by fix M-G in round 2): a
 delivery row records a SUCCESSFUL send only. The sender runs first;
 on success the row is written, keyed by (incident, stage, due time),
-and the stage advances (stamping sent_at for the send stage); on
-sender failure a "<stage>_failed" audit row is written, the stage
-does not advance, sent_at is not stamped, and the same firing
-retries on the next tick. This accepts a narrow duplicate-send
+and the stage advances, stamping sent_at on the first successful
+delivery of ANY stage (fix B1, round 4: an incident whose send
+stage fired undeliverable must still become ACK-able when a later
+stage delivers); on sender failure a "<stage>_failed" audit row is
+written, the stage does not advance, sent_at is not stamped, and
+the same firing retries on the next tick. This accepts a narrow duplicate-send
 window - a crash between a successful send and its record can
 re-send that firing once - in exchange for never losing a wake
 silently and never asserting a sent_at for a message that was not
@@ -538,7 +540,7 @@ class Engine:
                             detail=due_key + ":undeliverable")
                         log.warning("undeliverable %s for %s: no"
                                     " target chat", stage, inc["id"])
-                self._advance(inc, stage, now, sent=False)
+                self._advance(inc, stage, now)
                 inc = self.store.get_incident(inc["id"])
                 continue
             # DECISION (fix M-G, round 2): record-first is
@@ -570,47 +572,56 @@ class Engine:
                 self.store.record_delivery(inc["id"], stage, now,
                                            detail=due_key)
                 out.append(action)
-            self._advance(inc, stage, now)
+            self._advance(inc, stage, now, delivered_at=now)
             inc = self.store.get_incident(inc["id"])
         return out
 
-    def _advance(self, inc, stage, now, sent=True):
+    def _advance(self, inc, stage, now, delivered_at=None):
         # Ruling 2026-12-06: the ladder is anchored to detected_at
-        # (relay receipt), not red_at. `sent` is False for an
-        # undeliverable firing: sent_at is stamped only when a send
-        # actually happened.
+        # (relay receipt), not red_at.
+        # Fix B1 (round 4): sent_at is stamped on the FIRST
+        # successful delivery of ANY stage, not only the send
+        # stage. An incident born unregistered fires its send
+        # stage undeliverable (delivered_at None, no stamp); when
+        # the registration heals and the resend really delivers,
+        # the incident must become ACK-able - record_ack rejects
+        # every ACK while sent_at is None, so the send-only stamp
+        # left healed incidents permanently un-ACKable, paging
+        # backup every 300s forever. delivered_at is passed only
+        # by a firing that actually sent: an undeliverable firing
+        # never stamps, so sent_at is never asserted for a
+        # message that was not sent (fix M-G invariant).
         anchor = store_mod.parse_ts(inc["detected_at"] or inc["red_at"])
         if stage == "send":
             fields = {"stage": "resend",
                       "next_action_due": store_mod.fmt_ts(
                           anchor + timedelta(seconds=NEXT_DUE["send"]))}
-            if sent:
-                fields["sent_at"] = now
-            self.store.update_incident(inc["id"], **fields)
         elif stage in ("resend", "escalate"):
-            self.store.update_incident(
-                inc["id"], stage=NEXT_STAGE[stage],
-                next_action_due=store_mod.fmt_ts(
-                    anchor + timedelta(seconds=NEXT_DUE[stage])))
+            fields = {"stage": NEXT_STAGE[stage],
+                      "next_action_due": store_mod.fmt_ts(
+                          anchor + timedelta(seconds=NEXT_DUE[stage]))}
         elif stage == "takeover":
             # Fix M15: the clock never stamps takeover_at; only
             # Store.record_takeover (an explicit event) does.
-            self.store.update_incident(
-                inc["id"], stage="backup",
-                next_action_due=store_mod.fmt_ts(
-                    anchor + timedelta(seconds=NEXT_DUE["takeover"])))
+            fields = {"stage": "backup",
+                      "next_action_due": store_mod.fmt_ts(
+                          anchor + timedelta(
+                              seconds=NEXT_DUE["takeover"]))}
         elif stage == "backup":
             # Fix M14: at most one backup per tick — when far behind,
             # the next backup is due one interval from now, not from
             # the stale due time.
-            self.store.update_incident(
-                inc["id"], stage="backup",
-                next_action_due=store_mod.fmt_ts(
-                    store_mod.parse_ts(now)
-                    + timedelta(seconds=BACKUP_EVERY)))
+            fields = {"stage": "backup",
+                      "next_action_due": store_mod.fmt_ts(
+                          store_mod.parse_ts(now)
+                          + timedelta(seconds=BACKUP_EVERY))}
         elif stage == "remind":
-            self.store.update_incident(
-                inc["id"], stage="done", next_action_due=None)
+            fields = {"stage": "done", "next_action_due": None}
+        else:
+            return
+        if delivered_at is not None and not inc.get("sent_at"):
+            fields["sent_at"] = delivered_at
+        self.store.update_incident(inc["id"], **fields)
 
 
 def main():
