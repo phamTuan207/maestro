@@ -21,6 +21,11 @@ never talks to chat — it emits actions through a sender callable
   bridge outbox, run the escalation tick.
 - `engine.py` — the escalation ladder plus the bridge intake and
   the notice consumer; also runnable standalone.
+- `registration.py` — the registration-source interface (fix round
+  2, ruling B2): incident creation asks it for the PR author's
+  `author` + `target_chat`. Ships a null implementation and a
+  JSON-file implementation; the fleet-local source is supplied by
+  momo's bridge from local config, never hardcoded here.
 
 ## Running
 
@@ -35,8 +40,10 @@ python3 receiver.py --db ~/workspace/gate-signal-relay/data/relay.db --port 8787
 The secret comes from `GATE_SIGNAL_WEBHOOK_SECRET` or a laptop-local
 JSON config (`--config`, `{"webhook_secret": "..."}`), never from
 git. With no secret configured the handler refuses every delivery
-(503); with no required checks configured it starts loudly and
-creates zero incidents — set the gate list.
+(503). Requiredness for the webhook lane is the
+`GATE_SIGNAL_REQUIRED_CHECKS` list unioned with the required
+contexts the poller persists per repo (fix M-J); with neither
+available it starts loudly and creates zero incidents.
 
 Poller / driver (takes an flock on `<db>.lock`; a second instance
 refuses to start):
@@ -55,6 +62,23 @@ python3 engine.py --db ... --takeover <incident-id> --by <coordinator>
 
 `GATE_SIGNAL_COORDINATOR_CHAT` / `GATE_SIGNAL_ONCALL_CHAT` set the
 escalation targets carried on escalate/takeover/backup actions.
+Escalation stages are addressed ONLY to those chats (fix M-F):
+with none configured they are undeliverable, never silently
+re-targeted to the author's chat, and the engine warns loudly at
+startup.
+
+`GATE_SIGNAL_REGISTRATION_FILE` points at a JSON file mapping
+`"<repo_id>:<pr>"` to `{"author": ..., "target_chat": ...}` (the
+generic stand-in for the bridge's local config). With no
+registration source configured, both entry points warn loudly:
+incidents are still recorded, but undeliverable (fix RB2) — the
+sender is never called for them, `sent_at` is never stamped, the
+ladder keeps advancing internally, and each firing is recorded
+with an `undeliverable` delivery detail.
+
+Driver mutual exclusion (fix M-C): exactly one ticking driver may
+run — `poller.py` and standalone `engine.py` take the same flock
+on `<db>.lock`; the webhook receiver never ticks.
 
 ## Rules baked in
 
@@ -67,6 +91,22 @@ escalation targets carried on escalate/takeover/backup actions.
   open-red-only, never to blindness.
 - A cycle that cannot finish in 10 minutes opens an investigation
   row with the missing hour range.
+- Send semantics (fix M-G, round 2): a delivery row records a
+  SUCCESSFUL send only. The sender runs first; on failure a
+  `<stage>_failed` audit row is written, the stage does not
+  advance, `sent_at` is not stamped, and the firing retries next
+  tick. This accepts a narrow duplicate-send window (a crash
+  between a successful send and its record can re-send once) in
+  exchange for never losing a wake silently and never asserting a
+  `sent_at` for a message that was not sent.
+- A status green closes only its own provider's incidents
+  (fix RB4); the bridge outbox is consumed entry-by-entry under a
+  byte cursor, so one malformed line can no longer brick the
+  driver (fix RB3).
+- History is pruned (fix N12): etag pairs idle for a week and
+  acks/deliveries of closed incidents older than 30 days are
+  deleted at cycle end. Pruning `outbox.jsonl` is the bridge's
+  job, not the receiver's.
 
 ## Tests
 
@@ -74,5 +114,7 @@ escalation targets carried on escalate/takeover/backup actions.
 python3 -m unittest discover -s tests -p 'test_gate_signal.py' -v
 ```
 
-Test databases live under `~/workspace/gate-signal-relay/test-scratch`
-(override with `GATE_SIGNAL_TEST_SCRATCH`), never in the repo tree.
+Test databases live in per-test unique directories under
+`~/workspace/gate-signal-relay/test-scratch` (override the base
+with `GATE_SIGNAL_TEST_SCRATCH`), never in the repo tree, so
+concurrent suite runs cannot interfere.
