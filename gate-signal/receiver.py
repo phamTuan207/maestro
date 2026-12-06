@@ -393,6 +393,18 @@ def make_handler(store, required_checks=None, registration=None,
                                   "reason": "bad content-length"})
                 return
             if length > MAX_BODY:
+                # Fix M11 (round 3): drain the request body before
+                # replying. Closing the socket with 1MB+ unread
+                # made the client's sendall race the close, and the
+                # suite flaked with BrokenPipeError (~1 run in 10,
+                # always this test). Draining first makes the 413
+                # deterministic.
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
                 self._reply(413, {"status": "malformed",
                                   "reason": "body too large"})
                 return
