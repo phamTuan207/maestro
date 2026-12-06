@@ -5,6 +5,7 @@ next to this file (never /tmp) and are removed on teardown.
 Run: python3 -m unittest discover -s tests -p 'test_gate_signal.py' -v
 """
 
+import fcntl
 import hashlib
 import hmac
 import http.client
@@ -664,6 +665,98 @@ class GateSignalTest(unittest.TestCase):
         actions = eng.tick(T0)
         self.assertEqual([a["kind"] for a in actions], ["send"])
         self.assertEqual(actions[0]["target_chat"], "momo-main")
+
+    def test_me_poller_main_once(self):
+        # Round-2 M-E: the production entry point itself - flock,
+        # token, registration wiring, cycle + intake + tick - runs
+        # end to end against a fake client. (Before round 2 no test
+        # called any main().)
+        db = self.scratch / "poller-main.db"
+        reg_file = self.scratch / "registration.json"
+        reg_file.write_text(json.dumps(
+            {"%d:1372" % REPO_ID: {"author": "momo",
+                                   "target_chat": "momo-main"}}),
+            encoding="utf-8")
+        cr = check_run_payload()["check_run"]
+        client = FakeClient(repo_routes([pr_obj(1372)], crs=[cr]))
+        argv = ["poller.py", "--db", str(db), "--repo",
+                "%d=%s" % (REPO_ID, REPO), "--once"]
+        env = {"GITHUB_TOKEN": "test-token",
+               "GATE_SIGNAL_REGISTRATION_FILE": str(reg_file)}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(poller, "GitHubClient",
+                                  lambda store, token: client), \
+                mock.patch.object(sys, "argv", argv):
+            rc = poller.main()
+        self.assertEqual(rc, 0)
+        st = Store(db)
+        self.stores.append(st)
+        self.assertEqual(st.count_incidents(), 1)
+        inc = st.get_incident(
+            st.conn.execute("SELECT id FROM incidents").fetchone()["id"])
+        # The registration source was really wired in (fix RB2)...
+        self.assertEqual(inc["author"], "momo")
+        self.assertEqual(inc["target_chat"], "momo-main")
+        # ...and the tick really ran in main: the send was emitted
+        # to the default outbox and sent_at was stamped.
+        self.assertIsNotNone(inc["sent_at"])
+        outbox = Path(db).parent / "outbox.jsonl"
+        self.assertIn(inc["id"], outbox.read_text(encoding="utf-8"))
+
+    def test_me_engine_main_once(self):
+        # Round-2 M-E: the standalone driver entry point ticks a
+        # real store once and exits 0.
+        db = self.scratch / "engine-main.db"
+        st = Store(db)
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 REGISTRATION, now=store_mod.now_ts())
+        iid = result["incident"]["id"]
+        st.close()
+        argv = ["engine.py", "--db", str(db), "--once"]
+        with mock.patch.object(sys, "argv", argv):
+            rc = engine_mod.main()
+        self.assertEqual(rc, 0)
+        outbox = Path(db).parent / "outbox.jsonl"
+        self.assertIn(iid, outbox.read_text(encoding="utf-8"))
+        st2 = Store(db)
+        self.stores.append(st2)
+        self.assertIsNotNone(st2.get_incident(iid)["sent_at"])
+
+    def test_mc_engine_main_refuses_when_locked(self):
+        # Round-2 M-C: the standalone driver takes the same flock
+        # as the poller and refuses to start (exit 3) while another
+        # driver holds it - two drivers never tick one store.
+        db = self.scratch / "engine-locked.db"
+        handle = open(str(db) + ".lock", "a+")
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            argv = ["engine.py", "--db", str(db), "--once"]
+            with mock.patch.object(sys, "argv", argv):
+                rc = engine_mod.main()
+        finally:
+            handle.close()
+        self.assertEqual(rc, 3)
+
+    def test_mb_poller_main_survives_cycle_failure(self):
+        # Round-2 M-B: a client that raises on every call kills the
+        # cycle, not the driver: main logs it and exits 1 on --once
+        # instead of propagating.
+        class RaisingClient:
+            calls = 0
+
+            def get(self, url, etag=None):
+                raise RuntimeError("network exploded")
+
+        db = self.scratch / "poller-raising.db"
+        argv = ["poller.py", "--db", str(db), "--repo",
+                "%d=%s" % (REPO_ID, REPO), "--once"]
+        with mock.patch.dict(os.environ,
+                             {"GITHUB_TOKEN": "test-token"}), \
+                mock.patch.object(poller, "GitHubClient",
+                                  lambda store, token: RaisingClient()), \
+                mock.patch.object(sys, "argv", argv):
+            rc = poller.main()
+        self.assertEqual(rc, 1)
 
     # -- budget guard ---------------------------------------------------------
 
