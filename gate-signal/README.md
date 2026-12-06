@@ -86,9 +86,26 @@ on `<db>.lock`; the webhook receiver never ticks.
   per coordinator ruling 2026-12-06; `red_at` only starts the
   red-to-ACK measurement.
 - Budget guard counts charged requests only, verified against
-  `X-RateLimit-Remaining` (ruling 2026-12-06): 900 charged/hour hard
-  cap, projection-checked before every batch; stop mode degrades to
-  open-red-only, never to blindness.
+  `X-RateLimit-Remaining` (ruling 2026-12-06): 900 charged/hour is
+  a work-ADMISSION cap (fix M13, round 3) - admission is checked
+  before every list request and every PR batch, and admitted work
+  may finish past 900 by at most one batch projection (4 charged
+  requests, protection fetch included), plus the stop-mode
+  open-red re-checks. Stop mode degrades to open-red-only, never
+  to blindness.
+- The closed-PR walk (ruling 2026-12-06) reads
+  `pulls?state=closed&sort=updated&direction=desc`, stops after
+  the first page entirely older than the last poll, and is
+  hard-capped at 10 pages per repo per cycle. (GitHub's
+  `GET /pulls` has no `since` parameter; the round-2 `&since=`
+  was silently ignored.)
+- Registration (ruling 2026-12-06): a configured registration
+  file that is missing or malformed fails loud at startup and
+  per entry - one malformed entry loses only its own PR's
+  registration. Registration re-resolves at delivery time, so a
+  late registration heals an open incident and a reassignment
+  revokes the former author's ACK power. A blank chat target is
+  undeliverable.
 - A cycle that cannot finish in 10 minutes opens an investigation
   row with the missing hour range.
 - Send semantics (fix M-G, round 2): a delivery row records a
