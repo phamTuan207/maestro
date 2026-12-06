@@ -259,13 +259,21 @@ class Engine:
             "GATE_SIGNAL_COORDINATOR_CHAT")
         self.oncall_chat = oncall_chat or os.environ.get(
             "GATE_SIGNAL_ONCALL_CHAT") or self.coordinator_chat
+        if self.coordinator_chat is None:
+            # Fix M-F (round 2): fail loud - with no coordinator (or
+            # on-call) chat configured, escalation stages are
+            # undeliverable; they are never silently re-targeted to
+            # the author's chat.
+            log.warning("GATE_SIGNAL_COORDINATOR_CHAT is not set:"
+                        " escalate/takeover/backup stages will be"
+                        " UNDELIVERABLE")
 
     def _target(self, inc, stage):
         if stage in ("send", "resend", "remind"):
             return inc["target_chat"]
         if stage == "escalate":
-            return self.coordinator_chat or inc["target_chat"]
-        return self.oncall_chat or inc["target_chat"]
+            return self.coordinator_chat
+        return self.oncall_chat
 
     def tick(self, now=None):
         now = store_mod.coerce_ts(now or store_mod.now_ts())

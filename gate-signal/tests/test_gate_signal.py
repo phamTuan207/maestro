@@ -437,7 +437,9 @@ class GateSignalTest(unittest.TestCase):
         result = ingest_payload(st, check_run_payload())
         iid = result["incident"]["id"]
         sent = []
-        eng = engine_mod.Engine(st, sender=sent.append)
+        eng = engine_mod.Engine(st, sender=sent.append,
+                                coordinator_chat="coord-main",
+                                oncall_chat="oncall-main")
         self.assertEqual([a["kind"] for a in eng.tick(T0)], ["send"])
         self.assertEqual(eng.tick(ts(29)), [])
         self.assertEqual([a["kind"] for a in eng.tick(ts(30))], ["resend"])
@@ -451,7 +453,9 @@ class GateSignalTest(unittest.TestCase):
         st = self.make_store()
         ingest_payload(st, check_run_payload())
         sent = []
-        eng = engine_mod.Engine(st, sender=sent.append)
+        eng = engine_mod.Engine(st, sender=sent.append,
+                                coordinator_chat="coord-main",
+                                oncall_chat="oncall-main")
         kinds = [a["kind"] for a in eng.tick(ts(400))]
         self.assertEqual(kinds, ["send", "resend", "escalate", "takeover",
                                  "backup"])
@@ -465,7 +469,9 @@ class GateSignalTest(unittest.TestCase):
                                  REGISTRATION, now=ts(240))
         self.assertEqual(result["status"], "created")
         sent = []
-        eng = engine_mod.Engine(st, sender=sent.append)
+        eng = engine_mod.Engine(st, sender=sent.append,
+                                coordinator_chat="coord-main",
+                                oncall_chat="oncall-main")
         self.assertEqual([a["kind"] for a in eng.tick(ts(240))], ["send"])
         self.assertEqual(eng.tick(ts(269)), [])
         self.assertEqual([a["kind"] for a in eng.tick(ts(270))], ["resend"])
@@ -550,13 +556,40 @@ class GateSignalTest(unittest.TestCase):
         st = self.make_store()
         ingest_payload(st, check_run_payload())
         sent = []
-        eng = engine_mod.Engine(st, sender=sent.append)
+        eng = engine_mod.Engine(st, sender=sent.append,
+                                coordinator_chat="coord-main",
+                                oncall_chat="oncall-main")
         kinds = [a["kind"] for a in eng.tick(ts(3 * 3600))]
         self.assertEqual(kinds, ["send", "resend", "escalate",
                                  "takeover", "backup"])
         self.assertEqual(eng.tick(ts(3 * 3600 + 299)), [])
         self.assertEqual([a["kind"] for a in eng.tick(ts(3 * 3600 + 300))],
                          ["backup"])
+
+    def test_mf_escalation_never_falls_back_to_author_chat(self):
+        # Round-2 M-F: with no coordinator/on-call chat configured,
+        # escalate/takeover stages used to be silently addressed to
+        # the author's own chat. Now they are undeliverable (the
+        # ladder still advances internally), the author only ever
+        # receives send/resend/remind, and Engine warns at startup.
+        st = self.make_store()
+        result = ingest_payload(st, check_run_payload())
+        iid = result["incident"]["id"]
+        sent = []
+        with self.assertLogs("gate-signal.engine", level="WARNING"):
+            eng = engine_mod.Engine(st, sender=sent.append)
+        self.assertEqual([a["kind"] for a in eng.tick(T0)], ["send"])
+        self.assertEqual([a["kind"] for a in eng.tick(ts(30))],
+                         ["resend"])
+        self.assertEqual(eng.tick(ts(60)), [])   # escalate: no target
+        self.assertEqual(eng.tick(ts(120)), [])  # takeover: no target
+        self.assertEqual([a["kind"] for a in sent], ["send", "resend"])
+        self.assertTrue(all(a["target_chat"] == "momo-main"
+                            for a in sent))
+        inc = st.get_incident(iid)
+        self.assertEqual(inc["stage"], "backup")
+        self.assertTrue(st.delivery_exists_for(
+            iid, "escalate", "due:" + ts(60) + ":undeliverable"))
 
     def test_m15_takeover_targets_and_explicit_event(self):
         # Fix M15: escalate routes to the coordinator, takeover to
