@@ -482,9 +482,13 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(inc["red_at"], T0)
         self.assertEqual(inc["detected_at"], ts(240))
 
-    def test_m6_no_double_send_after_sender_failure(self):
-        # Fix M6: the delivery row is recorded before the sender
-        # runs; a sender failure after the record never re-sends.
+    def test_mg_sender_failure_retries_and_sent_at_only_on_success(self):
+        # Round-2 M-G: REPLACES test_m6_no_double_send_after_sender_
+        # failure, whose expectations encoded the record-first
+        # trade-off (lost send, false sent_at). Under the reversed
+        # semantics a sender failure writes a "<stage>_failed" audit
+        # row, does not advance, does not stamp sent_at, and the
+        # same firing retries next tick, landing exactly once.
         st = self.make_store()
         result = ingest_payload(st, check_run_payload())
         iid = result["incident"]["id"]
@@ -492,18 +496,24 @@ class GateSignalTest(unittest.TestCase):
 
         def flaky(action):
             calls.append(action)
-            raise RuntimeError("sender died after recording")
+            raise RuntimeError("sender died")
 
         eng = engine_mod.Engine(st, sender=flaky)
         self.assertEqual(eng.tick(T0), [])
         self.assertEqual(len(calls), 1)
+        inc = st.get_incident(iid)
+        self.assertEqual(inc["stage"], "send")
+        self.assertIsNone(inc["sent_at"])
+        self.assertTrue(st.delivery_exists(iid, "send_failed"))
         good = []
         eng2 = engine_mod.Engine(st, sender=good.append)
-        self.assertEqual(eng2.tick(T0), [])
-        self.assertEqual(good, [])
+        actions = eng2.tick(T0)
+        self.assertEqual([a["kind"] for a in actions], ["send"])
+        self.assertEqual(len(good), 1)
         inc = st.get_incident(iid)
         self.assertEqual(inc["stage"], "resend")
         self.assertEqual(inc["sent_at"], T0)
+        self.assertEqual(eng2.tick(T0), [])
 
     def test_mb_notice_failure_does_not_abort_tick(self):
         # Round-2 M-B: a sender failure inside _emit_notices used
@@ -545,7 +555,8 @@ class GateSignalTest(unittest.TestCase):
         inc, _ = self.make_sent_incident(st)
         st.record_delivery(inc["id"], "receipt", ts(10))
         sent = []
-        eng = engine_mod.Engine(st, sender=sent.append)
+        eng = engine_mod.Engine(st, sender=sent.append,
+                                coordinator_chat="coord-main")
         self.assertEqual(eng.tick(ts(30)), [])
         self.assertEqual(st.get_incident(inc["id"])["stage"], "escalate")
         kinds = [a["kind"] for a in eng.tick(ts(60))]

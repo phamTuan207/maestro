@@ -19,10 +19,19 @@ on a short local loop for the pilot, and `--takeover <id>` records a
 real coordinator takeover (fix M15: takeover_at is stamped only by
 that explicit event, never by the clock).
 
-Send atomicity (fix M6): the delivery row is recorded BEFORE the
-sender runs, keyed by (incident, stage); a crash or a sender failure
-after the record never re-sends the stage — the next tick sees the
-row and only advances. The outbox sender flushes and fsyncs.
+Send semantics (fix M6, reversed by fix M-G in round 2): a
+delivery row records a SUCCESSFUL send only. The sender runs first;
+on success the row is written, keyed by (incident, stage, due time),
+and the stage advances (stamping sent_at for the send stage); on
+sender failure a "<stage>_failed" audit row is written, the stage
+does not advance, sent_at is not stamped, and the same firing
+retries on the next tick. This accepts a narrow duplicate-send
+window - a crash between a successful send and its record can
+re-send that firing once - in exchange for never losing a wake
+silently and never asserting a sent_at for a message that was not
+sent: a duplicate wake is visible and recoverable, a lost wake
+with a false audit trail is not. The outbox sender flushes and
+fsyncs.
 
 Resend gate (fix M7): at the resend stage the engine re-reads the
 bridge delivery receipt; when a receipt row exists for the incident
@@ -380,16 +389,34 @@ class Engine:
                 self._advance(inc, stage, now, sent=False)
                 inc = self.store.get_incident(inc["id"])
                 continue
-            # Fix M6: record first, then send, then advance. The
-            # idempotency key is (incident, stage, due time): if that
-            # row already exists (crash or sender failure after the
-            # record), never send that firing twice — only advance.
-            # A repeating stage (backup) fires once per due time.
+            # DECISION (fix M-G, round 2): record-first is
+            # REVERSED. The delivery row records a successful send
+            # only: the sender runs first; on success the row is
+            # written with the (incident, stage, due-time)
+            # idempotency key and _advance stamps sent_at; on
+            # sender failure a "<stage>_failed" audit row is
+            # written, the stage does NOT advance, sent_at is NOT
+            # stamped, and the same firing retries next tick. The
+            # accepted cost is a narrow duplicate-send window (a
+            # crash between a successful send and its record can
+            # re-send once); the rejected alternative was
+            # record-first's lost send with a false sent_at - a
+            # duplicate wake is visible and recoverable, a lost
+            # wake with a false audit trail is not.
             if not self.store.delivery_exists_for(inc["id"], stage,
                                                   due_key):
+                try:
+                    self.sender(action)
+                except Exception:
+                    log.exception("send failed for %s stage %s;"
+                                  " firing will retry next tick",
+                                  inc["id"], stage)
+                    self.store.record_delivery(
+                        inc["id"], stage + "_failed", now,
+                        detail=due_key)
+                    break
                 self.store.record_delivery(inc["id"], stage, now,
                                            detail=due_key)
-                self.sender(action)
                 out.append(action)
             self._advance(inc, stage, now)
             inc = self.store.get_incident(inc["id"])
