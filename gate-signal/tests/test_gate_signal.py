@@ -339,6 +339,121 @@ class GateSignalTest(unittest.TestCase):
             self.assertEqual(errors, [],
                              "round %d: %r" % (round_no, errors))
 
+    def test_m12_receiver_main_with_registration_file(self):
+        # Round-3 M12: no test drove receiver.main itself - the
+        # production entry point (env secret, env registration
+        # file, real socket). A signed delivery against the
+        # subprocess creates an incident carrying the registered
+        # author/chat, and the registered author's ACK is then
+        # accepted against it.
+        import socket
+        import subprocess
+        import time
+
+        reg_file = self.scratch / "registration.json"
+        reg_file.write_text(json.dumps(
+            {"%d:1372" % REPO_ID: {"author": "momo",
+                                   "target_chat": "momo-main"}}),
+            encoding="utf-8")
+        db = self.scratch / "prod.db"
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        env = dict(os.environ,
+                   GATE_SIGNAL_WEBHOOK_SECRET=SECRET,
+                   GATE_SIGNAL_REGISTRATION_FILE=str(reg_file),
+                   GATE_SIGNAL_REQUIRED_CHECKS="arch-guard")
+        receiver_py = (Path(__file__).resolve().parent.parent
+                       / "receiver.py")
+        proc = subprocess.Popen(
+            [sys.executable, str(receiver_py), "--db", str(db),
+             "--port", str(port)],
+            env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT)
+        try:
+            body = json.dumps(check_run_payload()).encode()
+            signature = "sha256=" + hmac.new(
+                SECRET.encode(), body, hashlib.sha256).hexdigest()
+            code = None
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", port, timeout=5)
+                    conn.request(
+                        "POST", "/webhook", body=body,
+                        headers={"X-GitHub-Event": "check_run",
+                                 "X-Hub-Signature-256": signature,
+                                 "Content-Type": "application/json"})
+                    resp = conn.getresponse()
+                    resp.read()
+                    code = resp.status
+                    conn.close()
+                    break
+                except OSError:
+                    time.sleep(0.2)
+            self.assertEqual(code, 200)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+        st = Store(db)
+        self.stores.append(st)
+        self.assertEqual(st.count_incidents(), 1)
+        inc = st.conn.execute("SELECT * FROM incidents").fetchone()
+        self.assertEqual(inc["author"], "momo")
+        self.assertEqual(inc["target_chat"], "momo-main")
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        eng.tick(inc["detected_at"])
+        sent_at = st.get_incident(inc["id"])["sent_at"]
+        self.assertIsNotNone(sent_at)
+        # The subprocess stamped real-time values; the ACK must
+        # be strictly after sent_at (second resolution).
+        ack_ts = store_mod.fmt_ts(
+            store_mod.parse_ts(sent_at) + timedelta(seconds=2))
+        accepted, _reason = st.record_ack(
+            inc["id"], text="ACK " + inc["id"],
+            chat_id="momo-main", sender_id="momo",
+            sender_verified=True, msg_ts=ack_ts)
+        self.assertTrue(accepted)
+
+    def test_m12_ack_accepted_via_engine_main(self):
+        # Round-3 M12: the ACK path is exercised end-to-end
+        # through a production entry point - engine.main --once
+        # twice: the first run sends the incident (default outbox
+        # sender), the bridge outbox then carries the author's
+        # ACK, and the second --once run accepts it. (The
+        # incident is created with receiver.ingest, the same call
+        # poller.main makes; poller.main itself needs a live
+        # GitHub client and cannot run hermetically.)
+        st = self.make_store()
+        db = str(st.path)
+        created = receiver.ingest(st, make_event(), REQUIRED,
+                                  REGISTRATION, now=T0)
+        self.assertEqual(created["status"], "created")
+        iid = created["incident"]["id"]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        argv = ["engine.py", "--db", db, "--once",
+                "--bridge-outbox", str(outbox)]
+        with mock.patch.object(sys, "argv", argv):
+            self.assertEqual(engine_mod.main(), 0)
+        sent_at = st.get_incident(iid)["sent_at"]
+        self.assertIsNotNone(sent_at)
+        # The ACK rule requires msg_ts strictly after sent_at;
+        # both are second-resolution, so stamp the ACK 2s past
+        # the recorded send instead of racing the same second.
+        ack_ts = store_mod.fmt_ts(
+            store_mod.parse_ts(sent_at) + timedelta(seconds=2))
+        outbox.write_text(json.dumps(
+            {"type": "ack", "incident_id": iid,
+             "text": "ACK " + iid, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ack_ts}) + "\n", encoding="utf-8")
+        with mock.patch.object(sys, "argv", argv):
+            self.assertEqual(engine_mod.main(), 0)
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
+
     def test_m11_two_prs_two_incidents(self):
         # Fix M11: one webhook payload naming two PRs yields one
         # incident per PR, not just the first.
