@@ -1167,6 +1167,50 @@ class GateSignalTest(unittest.TestCase):
                                     REGISTRATION)
         self.assertEqual(result2["requests"], 3)
 
+    def test_m2_multipage_list_skips_first_page_etag(self):
+        # Round-2 residual (Seat 2 m2): a page-1 304 used to hide
+        # changes on pages 2+ of a multi-page list. After a fetch
+        # that spanned 2 pages, the next fetch sends no first-page
+        # ETag and re-reads in full; a single-page list keeps its
+        # conditional request.
+        class CondClient:
+            def __init__(self, paged):
+                self.paged = paged
+                self.etags_seen = []
+
+            def get(self, url, etag=None):
+                self.etags_seen.append(etag)
+                if url.endswith("page=2"):
+                    return 200, [{"n": 2}], None, {}
+                if etag is not None:
+                    return 304, None, None, {}
+                headers = {}
+                if self.paged:
+                    headers = {"Link": '<%s>; rel="next"'
+                               % (url + "&page=2")}
+                return 200, [{"n": 1}], "E1", headers
+
+        st = self.make_store()
+        url = "%s/repos/%s/pulls?state=open&per_page=100" % (API, REPO)
+        client = CondClient(paged=True)
+        ok, items, etags = poller._fetch_pages(st, client, url)
+        self.assertTrue(ok)
+        self.assertEqual(len(items), 2)
+        poller._persist_etags(st, etags)
+        client.etags_seen.clear()
+        ok, items, _ = poller._fetch_pages(st, client, url)
+        self.assertTrue(ok)
+        self.assertEqual(len(items), 2)
+        self.assertIsNone(client.etags_seen[0])
+        st2 = self.make_store("m2b")
+        client2 = CondClient(paged=False)
+        ok, items, etags = poller._fetch_pages(st2, client2, url)
+        self.assertEqual(len(items), 1)
+        poller._persist_etags(st2, etags)
+        ok, items, _ = poller._fetch_pages(st2, client2, url)
+        self.assertTrue(ok)
+        self.assertIsNone(items)
+
     def test_m19_slow_cycle_opens_investigation(self):
         # Fix M19: a cycle that cannot finish in 10 minutes opens an
         # investigation with the missing hour range.

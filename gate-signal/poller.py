@@ -301,9 +301,21 @@ def _fetch_pages(store, client, url, list_key=None, use_etag=True):
     etags = {}
     current = url
     first = True
+    pages = 0
     while current:
-        etag_in = store.get_cursor("etag:" + current) \
-            if first and use_etag else None
+        etag_in = None
+        if first and use_etag:
+            # Residual m2 (round 2): a page-1 304 must not hide
+            # changes on later pages, so when the previous full
+            # fetch of this list spanned more than one page the
+            # first-page ETag is not sent and the list is re-read.
+            try:
+                known_pages = int(store.get_cursor("pages:" + url)
+                                  or 1)
+            except ValueError:
+                known_pages = 1
+            if known_pages <= 1:
+                etag_in = store.get_cursor("etag:" + current)
         status, data, etag, headers = client.get(current, etag_in)
         if status == 304 and first:
             return True, None, {}
@@ -313,8 +325,10 @@ def _fetch_pages(store, client, url, list_key=None, use_etag=True):
             etags[current] = etag
         page = data if list_key is None else data.get(list_key) or []
         items.extend(page)
+        pages += 1
         current = _next_link(headers)
         first = False
+    store.set_cursor("pages:" + url, str(pages))
     return True, items, etags
 
 
