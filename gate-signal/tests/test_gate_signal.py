@@ -1520,9 +1520,8 @@ class GateSignalTest(unittest.TestCase):
         inc = result["incident"]
         outbox = self.scratch / "bridge-outbox.jsonl"
         outbox.write_text(json.dumps({
-            "type": "receipt", "incident": inc["id"],
-            "stage": "send", "at": ts(30)}) + "\n",
-            encoding="utf-8")
+            "type": "receipt", "incident_id": inc["id"],
+            "at": ts(30)}) + "\n", encoding="utf-8")
         st.close()
         argv = ["poller", "--db", db, "--once", "--repo",
                 "%d=%s" % (REPO_ID, REPO)]
@@ -1538,7 +1537,7 @@ class GateSignalTest(unittest.TestCase):
         # The receipt was consumed despite the missing token:
         # intake ran, and the delivery row exists.
         self.assertIsNotNone(st2.delivery_time_for(
-            inc["id"], "receipt", "send"))
+            inc["id"], "receipt", None))
         st2.close()
 
     def test_m10_malformed_repo_spec_is_usage_error(self):
