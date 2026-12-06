@@ -16,8 +16,10 @@ Identity choices where the draft is silent (see PR notes):
   combined-status API has no delivery id, so 0 keeps webhook and poll
   identities identical.
 - A status webhook carries no PR number; without a pr_resolver the
-  event is rejected as malformed (draft section 1: missing field,
-  never invent a filler). The poller knows the PR directly.
+  delivery is ignored with a 200 (fix M9, round 3) - never a
+  filler PR (draft section 1), and never a 400 either, which
+  GitHub would retry forever. The poller knows the PR directly
+  and covers status reds.
 """
 
 import argparse
@@ -57,7 +59,18 @@ def webhook_secret(config_path=None):
                 log.error("webhook config %s is not a JSON object",
                           path)
                 return None
-            return config.get("webhook_secret") or None
+            value = config.get("webhook_secret")
+            if value is not None and not (isinstance(value, str)
+                                          and value):
+                # Fix M8 (round 3): the secret VALUE was never
+                # type-checked; {"webhook_secret": 123} reached
+                # signature_ok, whose .encode() raised out of
+                # do_POST and dropped every delivery with no
+                # response at all - not even the fail-closed 503.
+                log.error("webhook secret in %s is not a non-empty"
+                          " string; failing closed", path)
+                return None
+            return value or None
         except (OSError, ValueError):
             log.error("cannot read webhook config file %s", path)
     return None
@@ -327,6 +340,18 @@ def handle_event(store, event_type, payload, required_checks=None,
     if error:
         log.warning("webhook rejected: %s", error)
         return {"status": "malformed", "reason": error}
+    if event_type == "status" and events \
+            and events[0].get("pr") is None:
+        # Fix M9 (round 3): receiver.main wires no pr_resolver, so
+        # every status delivery used to fail validate_event as
+        # malformed and get a 400 - and GitHub retries non-2xx
+        # deliveries forever against an endpoint that can never
+        # accept them. The poller covers status reds (it knows the
+        # PR directly), so the delivery is ignored with a 200,
+        # like a zero-PR check_run (fix N6). With a resolver
+        # wired, the event carries a PR and flows normally.
+        return {"status": "ignored",
+                "reason": "status event without a resolvable PR"}
     results = []
     for event in events:
         effective = required_checks

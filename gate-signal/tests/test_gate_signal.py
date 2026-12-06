@@ -246,6 +246,70 @@ class GateSignalTest(unittest.TestCase):
             server.server_close()
         self.assertEqual(st.count_incidents(), 0)
 
+    def test_m8_nonstring_webhook_secret_fails_closed(self):
+        # Round-3 M8: {"webhook_secret": 123} used to pass
+        # webhook_secret() unchecked; signature_ok then raised
+        # AttributeError on .encode() out of do_POST and every
+        # delivery was dropped with NO response. A non-string or
+        # empty secret now fails closed (None -> 503).
+        st = self.make_store()
+        for payload in ({"webhook_secret": 123},
+                        {"webhook_secret": ""},
+                        {"webhook_secret": ["x"]}):
+            with self.subTest(payload=payload):
+                config = self.scratch / "webhook-config.json"
+                config.write_text(json.dumps(payload),
+                                  encoding="utf-8")
+                with mock.patch.dict(os.environ):
+                    os.environ.pop("GATE_SIGNAL_WEBHOOK_SECRET",
+                                   None)
+                    self.assertIsNone(
+                        receiver.webhook_secret(str(config)))
+        config = self.scratch / "webhook-config.json"
+        config.write_text(json.dumps({"webhook_secret": 123}),
+                          encoding="utf-8")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("GATE_SIGNAL_WEBHOOK_SECRET", None)
+            secret = receiver.webhook_secret(str(config))
+        server = self._serve(receiver.make_handler(
+            st, REQUIRED, REGISTRATION, secret=secret))
+        try:
+            code = self._post(server, check_run_payload())
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(code, 503)
+        self.assertEqual(st.count_incidents(), 0)
+
+    def test_m9_status_webhook_without_pr_ignored(self):
+        # Round-3 M9: receiver.main wires no pr_resolver, so every
+        # status delivery used to 400 as malformed and GitHub
+        # retried it forever. It is now ignored with a 200 (the
+        # poller covers status reds); with a resolver, the same
+        # payload creates its incident.
+        st = self.make_store()
+        server = self._serve(receiver.make_handler(
+            st, REQUIRED, REGISTRATION, secret=SECRET))
+        payload = {
+            "repository": {"id": REPO_ID, "full_name": REPO},
+            "sha": SHA, "state": "failure", "context": "arch-guard",
+            "id": 501, "created_at": T0, "updated_at": T0,
+            "target_url": "https://example.com/1",
+        }
+        try:
+            code = self._post_raw(server, json.dumps(payload),
+                                  event="status")
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(code, 200)
+        self.assertEqual(st.count_incidents(), 0)
+        resolved = receiver.handle_event(
+            st, "status", payload, REQUIRED, REGISTRATION,
+            pr_resolver=lambda p: 1372, now=T0)
+        self.assertEqual(resolved["status"], "created")
+        self.assertEqual(st.count_incidents(), 1)
+
     def test_m11_two_prs_two_incidents(self):
         # Fix M11: one webhook payload naming two PRs yields one
         # incident per PR, not just the first.
