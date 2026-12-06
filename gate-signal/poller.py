@@ -22,7 +22,10 @@ at 900 the relay hard-stops new work; when the count plus the
 projected batch cost would pass 800 the cycle is restricted; the
 projection is re-checked before every PR batch and enforced
 mid-cycle. In stop mode the cycle degrades to open-red-only
-checking, never to total blindness. The hard stop also fires when
+checking, never to total blindness. Note (round-2 minor N2): the
+projection is per PR batch, so the final batch of a cycle can
+overshoot the 800 projection by one batch; the 900 hard stop is
+never overshot, because it is re-checked before every request. The hard stop also fires when
 the last seen X-RateLimit-Remaining drops below the fleet floor
 (5000 total minus the 4500 fleet envelope). Per-cycle request and
 charged counts are persisted in the cursor.
@@ -247,6 +250,10 @@ def required_contexts(store, client, repo, base, now):
     if raw is not None:
         try:
             entry = json.loads(raw)
+            if not isinstance(entry["contexts"], list):
+                # Fix N15 (round 2): a string "contexts" used to
+                # become a set of characters; treat as corrupt.
+                raise TypeError("contexts cache is not a list")
             cached = set(entry["contexts"])
             age = (store_mod.parse_ts(now)
                    - store_mod.parse_ts(entry["at"])).total_seconds()
@@ -332,9 +339,12 @@ def _fetch_pages(store, client, url, list_key=None, use_etag=True):
     return True, items, etags
 
 
-def _persist_etags(store, etags):
+def _persist_etags(store, etags, now=None):
     for url, etag in etags.items():
         store.set_cursor("etag:" + url, etag)
+        # Fix N12 (round 2): a companion timestamp lets the cycle
+        # prune etag pairs that have been idle for a week.
+        store.set_cursor("etag_at:" + url, now or store_mod.now_ts())
 
 
 def _cached_views(store, repo_id):
@@ -440,7 +450,7 @@ def _process_pr(store, client, repo, repo_view, pr, now,
         # Fix B6/B7: cursors and ETags advance only after a
         # successful observation + ingest of this PR.
         store.set_cursor(sha_key, pr["sha"])
-        _persist_etags(store, pending)
+        _persist_etags(store, pending, now)
     else:
         summary["failed_prs"] += 1
 
@@ -530,9 +540,20 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                 log.exception("poll cycle: PR %s in %s failed,"
                               " continuing", pr.get("number"), full)
                 summary["failed_prs"] += 1
-        _persist_etags(store, pulls_etags)
-        _persist_etags(store, closed_etags)
+        _persist_etags(store, pulls_etags, now)
+        _persist_etags(store, closed_etags, now)
         store.set_cursor("last_poll:%s" % repo["id"], now)
+    # Fix N12 (round 2): prune week-idle etag pairs and month-old
+    # history of closed incidents, so the cursor and history tables
+    # stop growing without bound.
+    etag_cutoff = store_mod.fmt_ts(
+        store_mod.parse_ts(now) - timedelta(days=7))
+    for key, at in store.cursor_items("etag_at:"):
+        if at < etag_cutoff:
+            store.delete_cursor(key)
+            store.delete_cursor("etag:" + key[len("etag_at:"):])
+    store.prune_history(store_mod.fmt_ts(
+        store_mod.parse_ts(now) - timedelta(days=30)))
     summary["requests"] = client.calls - start_calls
     summary["charged"] = store.count_requests_total() - charged_before
     end_dt = store_mod.parse_ts(clock()) if clock \

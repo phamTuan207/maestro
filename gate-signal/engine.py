@@ -70,6 +70,15 @@ NEXT_STAGE = {"send": "resend", "resend": "escalate",
 BACKUP_EVERY = 300
 
 
+def _url_line(inc):
+    """Fix N13 (round 2): never emit a blank URL line; fall back to
+    the PR's canonical URL when the event carried none."""
+    if inc.get("url"):
+        return inc["url"]
+    return "https://github.com/%s/pull/%s" % (inc.get("repo") or "",
+                                              inc["pr_number"])
+
+
 def chat_message(inc):
     """The exact 4-line bridge message from draft section 2."""
     repo_short = (inc.get("repo") or "").split("/")[-1]
@@ -77,7 +86,7 @@ def chat_message(inc):
         "GATE RED " + inc["id"],
         "%s#%s %s failed on %s" % (repo_short, inc["pr_number"],
                                    inc["check_name"], inc["head_sha"][:7]),
-        inc.get("url") or "",
+        _url_line(inc),
         "Reply exactly: ACK " + inc["id"],
     ])
 
@@ -92,22 +101,22 @@ def stage_message(inc, stage):
     if stage == "escalate":
         return "\n".join([
             "GATE ESCALATED " + inc["id"], line2,
-            inc.get("url") or "",
+            _url_line(inc),
             "No ACK within 60s of detection. Reply exactly: ACK "
             + inc["id"]])
     if stage == "takeover":
         return "\n".join([
             "GATE TAKEOVER OFFER " + inc["id"], line2,
-            inc.get("url") or "",
+            _url_line(inc),
             "Unowned 120s after detection. A coordinator takeover is"
             " a separate logged event, never an author ACK."])
     if stage == "backup":
         return "\n".join([
-            "GATE BACKUP " + inc["id"], line2, inc.get("url") or "",
+            "GATE BACKUP " + inc["id"], line2, _url_line(inc),
             "Still unowned; backup on-call paged."])
     if stage == "remind":
         return "\n".join([
-            "GATE REMIND " + inc["id"], line2, inc.get("url") or "",
+            "GATE REMIND " + inc["id"], line2, _url_line(inc),
             "ACKed but still red 10 minutes later."])
     return line2
 
@@ -480,6 +489,8 @@ def main():
     logging.basicConfig(level=logging.INFO)
     os.makedirs(os.path.dirname(args.db), exist_ok=True)
     store = store_mod.Store(args.db)
+    if args.takeover and not args.by:
+        parser.error("--takeover requires --by (fix N5)")
     if args.takeover:
         row = store.record_takeover(args.takeover, store_mod.now_ts(),
                                     by=args.by)

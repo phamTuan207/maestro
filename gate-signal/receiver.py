@@ -50,7 +50,14 @@ def webhook_secret(config_path=None):
     if path:
         try:
             with open(path, encoding="utf-8") as handle:
-                return json.load(handle).get("webhook_secret") or None
+                config = json.load(handle)
+            if not isinstance(config, dict):
+                # Fix N10 (round 2): a non-object config used to
+                # crash startup on .get; fail closed instead.
+                log.error("webhook config %s is not a JSON object",
+                          path)
+                return None
+            return config.get("webhook_secret") or None
         except (OSError, ValueError):
             log.error("cannot read webhook config file %s", path)
     return None
@@ -122,6 +129,10 @@ def validate_event(event):
     for field in ("repo_id", "pr", "provider_id", "run_id", "attempt"):
         value = event[field]
         if isinstance(value, bool):
+            return "non-integer field: %s" % field
+        if isinstance(value, str):
+            # Fix N7 (round 2): a string id is malformed, never
+            # silently coerced by int().
             return "non-integer field: %s" % field
         try:
             ivalue = int(value)
@@ -208,7 +219,10 @@ def _pr_numbers(prs):
         if not isinstance(entry, dict) or entry.get("number") is None:
             return None
         numbers.append(entry["number"])
-    return numbers or [None]
+    # Fix N6 (round 2): zero PRs means no events (the delivery is
+    # ignored with a 200), not a fabricated [None] event that reads
+    # as malformed.
+    return numbers
 
 
 def payload_to_events(event_type, payload, pr_resolver=None):
@@ -381,8 +395,12 @@ def make_handler(store, required_checks=None, registration=None,
             # thread-bound, and the store file is the shared state.
             # Fix M1/M16: a store or ingest failure is a 500 response,
             # never a dropped connection.
-            req_store = store_mod.Store(store.path)
+            # Fix N11 (round 2): the per-request store is built
+            # inside the try, so a construction failure is a 500
+            # JSON response, not a dropped connection.
+            req_store = None
             try:
+                req_store = store_mod.Store(store.path)
                 result = handle_event(
                     req_store, self.headers.get("X-GitHub-Event", ""),
                     payload, required_checks, registration, pr_resolver,
@@ -392,7 +410,8 @@ def make_handler(store, required_checks=None, registration=None,
                 self._reply(500, {"status": "error"})
                 return
             finally:
-                req_store.close()
+                if req_store is not None:
+                    req_store.close()
             # The store write already committed inside handle_event;
             # only now is a success response sent (draft section 5).
             code = 400 if result["status"] == "malformed" else 200

@@ -177,6 +177,7 @@ class Store:
         self.conn.executescript(SCHEMA)
         self.conn.commit()
         self._migrate_attempt_unique()
+        self._repair_legacy_timestamps()
 
     def _migrate_attempt_unique(self):
         """Fix B10 migration: rebuild `incidents` when its UNIQUE
@@ -519,8 +520,12 @@ class Store:
         """A real coordinator takeover (fix M15): an explicit event,
         never stamped by the escalation clock and never an author ACK.
         Stops the escalation ladder for this incident."""
+        if not by:
+            # Fix N5 (round 2): a takeover without an actor is not a
+            # takeover; the engine CLI requires --by.
+            raise ValueError("record_takeover requires 'by'")
         inc = self.get_incident(iid)
-        if inc is None:
+        if inc is None or inc["status"] not in ("open", "acked"):
             return None
         self.conn.execute(
             "UPDATE incidents SET takeover_at = ?, status = 'taken_over',"
@@ -571,6 +576,82 @@ class Store:
             return None
         return (parse_ts(inc["owner_ack_at"]) - parse_ts(inc["red_at"])
                 ).total_seconds()
+
+    # Ladder due offsets per stage, mirroring engine.NEXT_DUE
+    # semantics: when the stage itself fires, relative to
+    # detected_at.
+    _STAGE_DUE_OFFSETS = {"send": 0, "resend": 30, "escalate": 60,
+                          "takeover": 120, "backup": 300,
+                          "remind": 600}
+
+    def _repair_legacy_timestamps(self):
+        """Fix N9 (round 2): rows written before the B9 ingest-time
+        normalization can hold unparseable timestamps that crash
+        every later parse of the row. At open, normalize what
+        parses; for what does not: detected_at falls back to
+        red_at, then to now; red_at falls back to detected_at;
+        sent_at / owner_ack_at / takeover_at / green_at become
+        None; an open incident's unparseable next_action_due is
+        recomputed as detected_at + the stage's ladder offset."""
+        rows = self.conn.execute("SELECT * FROM incidents").fetchall()
+        for row in rows:
+            updates = {}
+            detected = normalize_ts(row["detected_at"]) \
+                if row["detected_at"] else None
+            red = normalize_ts(row["red_at"]) if row["red_at"] else None
+            if detected is None:
+                detected = red or now_ts()
+            if red is None:
+                red = detected
+            if row["detected_at"] != detected:
+                updates["detected_at"] = detected
+            if row["red_at"] != red:
+                updates["red_at"] = red
+            for field in ("sent_at", "owner_ack_at", "takeover_at",
+                          "green_at"):
+                value = normalize_ts(row[field]) if row[field] else None
+                if row[field] != value:
+                    updates[field] = value
+            if row["status"] in ("open", "acked") \
+                    and row["next_action_due"] is not None:
+                due = normalize_ts(row["next_action_due"])
+                if due is None:
+                    offset = self._STAGE_DUE_OFFSETS.get(
+                        row["stage"], 0)
+                    due = fmt_ts(parse_ts(detected)
+                                 + timedelta(seconds=offset))
+                if row["next_action_due"] != due:
+                    updates["next_action_due"] = due
+            if updates:
+                assignments = ", ".join("%s = ?" % key
+                                        for key in updates)
+                self.conn.execute(
+                    "UPDATE incidents SET %s WHERE id = ?" % assignments,
+                    tuple(updates.values()) + (row["id"],))
+        self.conn.commit()
+
+    def delete_cursor(self, key):
+        self.conn.execute("DELETE FROM cursor WHERE key = ?",
+                          (key,))
+        self.conn.commit()
+
+    def prune_history(self, before_ts):
+        """Fix N12 (round 2): bound table growth. Deletes acks and
+        deliveries older than before_ts that belong to incidents
+        no longer open, plus rate_log rows older than before_ts.
+        Returns the number of rows deleted."""
+        deleted = 0
+        for table in ("acks", "deliveries"):
+            cur = self.conn.execute(
+                "DELETE FROM %s WHERE at < ? AND incident_id IN"
+                " (SELECT id FROM incidents WHERE status NOT IN"
+                " ('open', 'acked'))" % table, (before_ts,))
+            deleted += cur.rowcount
+        cur = self.conn.execute("DELETE FROM rate_log WHERE at < ?",
+                                (before_ts,))
+        deleted += cur.rowcount
+        self.conn.commit()
+        return deleted
 
     def get_cursor(self, key, default=None):
         cur = self.conn.execute("SELECT value FROM cursor WHERE key = ?", (key,))

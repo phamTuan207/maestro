@@ -1698,7 +1698,9 @@ class GateSignalTest(unittest.TestCase):
     def test_malformed_and_not_required(self):
         st = self.make_store()
         no_pr = check_run_payload(pull_requests=[])
-        self.assertEqual(ingest_payload(st, no_pr)["status"], "malformed")
+        # Fix N6 (round 2): a zero-PR delivery is ignored (200),
+        # no longer reported malformed.
+        self.assertEqual(ingest_payload(st, no_pr)["status"], "ignored")
         events, _ = receiver.payload_to_events("check_run",
                                                check_run_payload())
         result = receiver.ingest(st, events[0], {"other-check"},
@@ -1707,6 +1709,89 @@ class GateSignalTest(unittest.TestCase):
         result = receiver.ingest(st, events[0], None, REGISTRATION, now=T0)
         self.assertEqual(result["status"], "not-required")
         self.assertEqual(st.count_incidents(), 0)
+
+    def test_n9_legacy_timestamps_repaired_on_open(self):
+        # Round-2 N9: a pre-B9 row with unparseable timestamps used
+        # to crash every later parse. Opening the store repairs it:
+        # detected_at falls back to red_at, an unparseable sent_at
+        # becomes None, and the open incident's due time is
+        # recomputed from detected_at + the stage offset (send: 0).
+        st = self.make_store()
+        result = ingest_payload(st, check_run_payload())
+        iid = result["incident"]["id"]
+        st.conn.execute(
+            "UPDATE incidents SET detected_at = 'garbage',"
+            " sent_at = 'junk', next_action_due = 'whenever'"
+            " WHERE id = ?", (iid,))
+        st.conn.commit()
+        st.close()
+        st2 = Store(st.path)
+        self.stores.append(st2)
+        inc = st2.get_incident(iid)
+        self.assertEqual(inc["detected_at"], T0)
+        self.assertIsNone(inc["sent_at"])
+        self.assertEqual(inc["next_action_due"], T0)
+
+    def test_n5_takeover_requires_by_and_open_state(self):
+        # Round-2 N5: record_takeover without an actor raises, and
+        # on a closed incident it is a no-op.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        with self.assertRaises(ValueError):
+            st.record_takeover(inc["id"], T0)
+        taken = st.record_takeover(inc["id"], ts(200), by="muse")
+        self.assertEqual(taken["status"], "taken_over")
+        self.assertIsNone(st.record_takeover(inc["id"], ts(300),
+                                             by="muse"))
+
+    def test_n7_string_ids_are_malformed(self):
+        # Round-2 N7: string-typed id fields used to be coerced by
+        # int(); they are malformed now.
+        events, error = receiver.payload_to_events(
+            "check_run", check_run_payload())
+        event = dict(events[0], run_id="90000000002")
+        self.assertIn("non-integer", receiver.validate_event(event))
+
+    def test_n12_prune_history_bounds_growth(self):
+        # Round-2 N12: prune_history removes old acks/deliveries of
+        # closed incidents and old rate_log rows, and keeps rows of
+        # still-open incidents.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        st.record_delivery(inc["id"], "send", T0, detail="due:x")
+        st.log_request(at=T0)
+        deleted = st.prune_history(ts(40 * 24 * 3600))
+        self.assertEqual(deleted, 1)  # only the rate_log row
+        self.assertTrue(st.delivery_exists(inc["id"], "send"))
+        receiver.ingest(st, {"repo_id": REPO_ID, "pr": 1372,
+                             "sha": SHA, "source": "check_run",
+                             "check_name": "arch-guard",
+                             "provider_id": 90000000001,
+                             "run_id": 90000000002, "attempt": 0,
+                             "outcome": "green", "red_at": ts(50)},
+                        REQUIRED, REGISTRATION, now=ts(50))
+        deleted = st.prune_history(ts(40 * 24 * 3600))
+        self.assertGreaterEqual(deleted, 1)
+        self.assertFalse(st.delivery_exists(inc["id"], "send"))
+
+    def test_n13_url_line_fallback_and_n15_contexts_shape(self):
+        # Round-2 N13: the chat message never has a blank URL line.
+        # Round-2 N15: a string "contexts" cache entry is corrupt,
+        # not a set of characters.
+        inc = {"id": "gs-x", "repo": REPO, "pr_number": 1372,
+               "check_name": "arch-guard", "head_sha": SHA,
+               "url": None}
+        lines = engine_mod.chat_message(inc).split("\n")
+        self.assertEqual(lines[2],
+                         "https://github.com/%s/pull/1372" % REPO)
+        st = self.make_store()
+        st.set_cursor("required:%s:main" % REPO_ID, json.dumps(
+            {"contexts": "arch-guard", "at": T0}))
+        client = FakeClient(repo_routes([pr_obj(1372)]))
+        repo = {"id": REPO_ID, "full_name": REPO}
+        contexts = poller.required_contexts(st, client, repo, "main",
+                                            ts(4000))
+        self.assertEqual(contexts, {"arch-guard"})
 
     # -- end to end ---------------------------------------------------------------
 
