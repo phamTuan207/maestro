@@ -2963,6 +2963,54 @@ class GateSignalTest(unittest.TestCase):
         poller.poll_cycle(st, client, repos, ts(200), REGISTRATION)
         self.assertTrue(st.has_open_incident(REPO_ID, 6001))
 
+    def test_n1_closed_pr_budget_skip_not_stranded(self):
+        # Round-6 N1 (MAJOR): the round-5 B2 floor only counted
+        # FAILURES. A closed PR whose observation was SKIPPED by
+        # the budget gate (restricted/stop early return in
+        # _process_pr: unchanged SHA, no open incident yet - the
+        # very case the closed walk exists to catch) recorded no
+        # failure, so last_poll advanced past it and the red was
+        # stranded permanently and silently. A designed skip now
+        # engages the same floor as a failure. (Seat 1's round-6
+        # repro, adopted as the pin.)
+        st = self.make_store()
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
+                      "&direction=desc&per_page=100" % (API, REPO))
+        # Cycle 1 (healthy): 6001 open, observed, no red yet.
+        routes = repo_routes([pr_obj(1372), pr_obj(6001)])
+        routes[closed_url] = (200, [], None)
+        client = FakeClient(routes)
+        poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+        self.assertEqual(st.get_cursor("pr_sha:%s:6001" % REPO_ID),
+                         SHA)
+        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID), T0)
+        # Cycle 2 (restricted budget): 6001 has closed with the
+        # same head SHA and its red now exists, updated ts(50).
+        self.fill_rate_log(st, 805)
+        cr = check_run_payload()["check_run"]
+        routes = repo_routes([pr_obj(1372)], crs=[cr])
+        routes[closed_url] = (
+            200, [{"number": 6001, "head": {"sha": SHA},
+                   "base": {"ref": "main"}, "updated_at": ts(50)}],
+            "E9")
+        client = ChargingFakeClient(routes, st)
+        summary = poller.poll_cycle(st, client, repos, ts(100),
+                                    REGISTRATION)
+        # The skip is not a failure - but the floor engages: the
+        # cursor stops at the skipped PR and the cycle's closed
+        # ETags are dropped, exactly as for a failure.
+        self.assertEqual(summary["failed_prs"], 0)
+        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID),
+                         ts(50))
+        self.assertIsNone(st.get_cursor("etag:" + closed_url))
+        self.assertFalse(st.has_open_incident(REPO_ID, 6001))
+        # Cycle 3 (healthy, rate window expired): the PR is
+        # offered again and its red is finally recorded.
+        client = FakeClient(routes)
+        poller.poll_cycle(st, client, repos, ts(3700), REGISTRATION)
+        self.assertTrue(st.has_open_incident(REPO_ID, 6001))
+
     def test_md_304_page_without_link_pages_onward(self):
         # Round-5 M-D (MAJOR): a 304 page used to end the
         # closed walk as complete - but GitHub sends no Link

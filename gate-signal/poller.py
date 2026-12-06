@@ -826,7 +826,9 @@ def _process_pr(store, client, repo, repo_view, pr, now,
                 registration, summary):
     """Observe and ingest one PR (fix RB1, round 2: called under
     a per-PR guard in poll_cycle, so one bad PR or event can
-    never kill the cycle or crash-loop the poller)."""
+    never kill the cycle or crash-loop the poller). Returns
+    "skipped" when the budget gate declined to observe the PR
+    at all, "processed" otherwise (round-6 N1)."""
     number = pr["number"]
     sha_key = "pr_sha:%s:%s" % (repo["id"], number)
     changed = store.get_cursor(sha_key) != pr["sha"]
@@ -836,9 +838,15 @@ def _process_pr(store, client, repo, repo_view, pr, now,
     state = budget_state(store, now, BATCH_PROJECTION)
     summary["budget"] = state
     if state == "stop" and not has_open:
-        return  # stop degrades to open-red-only (fix M3)
+        # Round-6 N1: a budget SKIP is reported to the caller
+        # like a failure - the round-5 B2 floor only counted
+        # failed_prs, so a closed PR skipped here (unchanged
+        # SHA, no open incident yet: the very case the closed
+        # walk exists to catch) was stranded when last_poll
+        # advanced past it, silently and permanently.
+        return "skipped"  # stop degrades to open-red-only (fix M3)
     if state == "restricted" and not changed and not has_open:
-        return
+        return "skipped"
     # Fix M13: an already-open red is re-checked even at the cap
     # (fix M3); everything else passes the admission gate.
     required = required_checks_for(store, client, repo_view,
@@ -873,6 +881,7 @@ def _process_pr(store, client, repo, repo_view, pr, now,
         _persist_etags(store, pending, now)
     else:
         summary["failed_prs"] += 1
+    return "processed"
 
 
 def poll_cycle(store, client, repos, now, registration=None, clock=None):
@@ -998,9 +1007,10 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
         closed_failed_floor = None  # fix B2 (round 5), below
         for pr in views:
             failed_before = summary["failed_prs"]
+            outcome = None
             try:
-                _process_pr(store, client, repo, repo_view, pr, now,
-                            registration, summary)
+                outcome = _process_pr(store, client, repo, repo_view,
+                                      pr, now, registration, summary)
             except Exception:
                 # Fix S2-B1 (round 3): the log line itself must be
                 # shape-safe - pr.get("number") on a non-dict view
@@ -1011,7 +1021,14 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                               pr.get("number")
                               if isinstance(pr, dict) else pr, full)
                 summary["failed_prs"] += 1
-            if summary["failed_prs"] > failed_before \
+            # Round-6 N1: a budget SKIP of a closed-offered PR
+            # engages the same floor as a failure - the PR was
+            # offered by the walk but never actually observed,
+            # whatever the reason, so the cursor must not
+            # advance past it and the cycle's closed ETags are
+            # dropped below.
+            if (summary["failed_prs"] > failed_before
+                    or outcome == "skipped") \
                     and isinstance(pr, dict) \
                     and pr.get("number") in closed_offered:
                 stamp = store_mod._parse_iso(
@@ -1029,6 +1046,9 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
             # at the earliest failed closed PR, and this cycle's
             # closed ETags are dropped, so the next cycle
             # re-fetches the pages and retries the PR.
+            # Round-6 N1: the floor is driven by failures AND by
+            # budget skips (see the loop above) - a designed skip
+            # strands the PR in exactly the same way.
             closed_etags = {}
             if new_last_poll is not None:
                 floor_dt = closed_failed_floor
