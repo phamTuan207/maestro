@@ -428,7 +428,15 @@ def _cached_views(store, repo_id):
     died identically and intake + tick never ran: a total driver
     stall until hand-edit. Non-dict entries (and dicts without an
     integer number) are dropped with a warning; the surviving
-    views still reconcile."""
+    views still reconcile.
+
+    Fix M8 (round 4): the FULL view shape is validated - the
+    round-3 check stopped at `number`, so a view with a missing
+    or non-string sha/base passed, _process_pr raised KeyError
+    (or built a nonsense URL) every cycle, the SHA cursor never
+    advanced, and the PR stayed dark while pulls kept 304ing.
+    A valid view is a dict with an int number and string sha
+    and base, exactly what _pr_view produces."""
     raw = store.get_cursor("prs:%s" % repo_id)
     if not raw:
         return []
@@ -447,7 +455,9 @@ def _cached_views(store, repo_id):
     for view in views:
         if isinstance(view, dict) \
                 and isinstance(view.get("number"), int) \
-                and not isinstance(view.get("number"), bool):
+                and not isinstance(view.get("number"), bool) \
+                and isinstance(view.get("sha"), str) \
+                and isinstance(view.get("base"), str):
             good.append(view)
         else:
             dropped += 1

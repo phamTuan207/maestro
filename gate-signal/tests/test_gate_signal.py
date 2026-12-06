@@ -2193,6 +2193,28 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(summary2["created"], 1)
         self.assertEqual(summary2["failed_prs"], 0)
 
+    def test_m8_cached_views_full_shape_validated(self):
+        # Round-4 M8: _cached_views validated only `number`, so
+        # a cached view with a missing/non-string sha or base
+        # passed, _process_pr raised every cycle, the SHA
+        # cursor never advanced, and the PR stayed dark while
+        # pulls kept 304ing (stop mode feeds this path exactly
+        # such cached views). The full shape _pr_view produces
+        # is now required; malformed entries drop, good ones
+        # survive.
+        st = self.make_store()
+        good = {"number": 1372, "sha": SHA, "base": "main",
+                "updated_at": T0}
+        st.set_cursor("prs:%s" % REPO_ID, json.dumps([
+            good,
+            {"number": 2001, "base": "main"},          # no sha
+            {"number": 2002, "sha": 42, "base": "main"},
+            {"number": 2003, "sha": SHA},              # no base
+            {"number": 2004, "sha": SHA, "base": 7},
+        ]))
+        views = poller._cached_views(st, REPO_ID)
+        self.assertEqual(views, [good])
+
     def test_minor_list_level_exception_contained(self):
         # Round-3 minor (fix item 1 residual): a pulls entry
         # missing head/base used to KeyError out of the views
