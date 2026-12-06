@@ -2305,6 +2305,140 @@ class GateSignalTest(unittest.TestCase):
         self.assertFalse(poller._updated_before(
             {"updated_at": "garbage"}, cursor))
 
+    def test_minor_notice_reresolves_registration(self):
+        # Round-4 minor: a queued resolved/summary notice was
+        # emitted to the chat pinned at insert, although stage
+        # delivery re-resolves (fix M4) - after a registration
+        # move the notice landed in a chat the author no longer
+        # owns. _emit_one_notice re-resolves first now.
+        st = self.make_store()
+        mapping = {(REPO_ID, 1372): {"author": "momo",
+                                     "target_chat": "old-chat"}}
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 mapping, now=T0)
+        self.assertEqual(result["status"], "created")
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append,
+                                registration=mapping)
+        eng.tick(T0)
+        self.assertEqual(sent[0]["target_chat"], "old-chat")
+        receiver.ingest(
+            st, make_event(outcome="green", conclusion="success",
+                           red_at=ts(300)), REQUIRED, mapping,
+            now=ts(300))
+        self.assertEqual(len(st.pending_notices()), 1)
+        mapping[(REPO_ID, 1372)] = {"author": "momo",
+                                    "target_chat": "new-chat"}
+        sent.clear()
+        eng.tick(ts(400))
+        notices = [a for a in sent
+                   if a["kind"] == "resolved_notice"]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["target_chat"], "new-chat")
+
+    def test_minor_failed_audit_row_once_per_firing(self):
+        # Round-4 minor: a permanently failing sender added one
+        # identical "<stage>_failed" audit row per tick,
+        # forever. The row is now written once per firing
+        # (keyed by the stage's due time, like the success row).
+        import sqlite3 as sql3
+        st = self.make_store()
+        receiver.ingest(st, make_event(), REQUIRED, REGISTRATION,
+                        now=T0)
+
+        def dead(action):
+            raise RuntimeError("sender down")
+
+        eng = engine_mod.Engine(st, sender=dead)
+        eng.tick(T0)
+        eng.tick(T0)
+        eng.tick(ts(10))
+        conn = sql3.connect(st.path)
+        try:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM deliveries"
+                " WHERE kind = 'send_failed'").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(count, 1)
+
+    def test_minor_outbox_cursor_requires_integrity_fields(self):
+        # Round-4 minor: a round-2 cursor (inode+offset only)
+        # was still honored although, without size+tail, it
+        # cannot detect the copytruncate regrow; a negative
+        # offset was honored too. Both now replay from 0
+        # (safe: ACKs first-wins, receipts idempotent).
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps({
+            "type": "ack", "incident_id": inc["id"],
+            "text": "ACK " + inc["id"], "chat_id": "momo-main",
+            "sender_id": "momo", "sender_verified": True,
+            "msg_ts": ts(42)}) + "\n", encoding="utf-8")
+        first = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(first["acks"], 1)
+        cursor = json.loads(st.get_cursor("bridge_outbox_cursor"))
+        st.set_cursor("bridge_outbox_cursor", json.dumps(
+            {"inode": cursor["inode"], "offset": cursor["offset"]}))
+        replay = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(replay["acks"], 1)
+        st.set_cursor("bridge_outbox_cursor", json.dumps(
+            {"inode": cursor["inode"], "offset": -5,
+             "size": cursor["size"], "tail": cursor["tail"]}))
+        replay2 = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(replay2["acks"], 1)
+
+    def test_minor_outbox_error_classification(self):
+        # Round-4 minor: the transient/permanent split keyed
+        # only on OperationalError - a plain DatabaseError fell
+        # into the generic handler and the entry was SKIPPED
+        # (lost), while InterfaceError/ProgrammingError are
+        # permanent and must skip. DatabaseError now stops the
+        # consume without advancing (retried next time);
+        # ProgrammingError skips and advances.
+        import sqlite3 as sql3
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps({
+            "type": "receipt", "incident_id": inc["id"],
+            "at": ts(10)}) + "\n", encoding="utf-8")
+        with mock.patch.object(
+                store_mod.Store, "record_delivery",
+                side_effect=sql3.DatabaseError("disk gone")):
+            stopped = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(stopped["receipts"], 0)
+        retried = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(retried["receipts"], 1)
+        outbox.write_text(json.dumps({
+            "type": "receipt", "incident_id": inc["id"],
+            "at": ts(20)}) + "\n", encoding="utf-8")
+        st.set_cursor("bridge_outbox_cursor", None)
+        with mock.patch.object(
+                store_mod.Store, "record_delivery",
+                side_effect=sql3.ProgrammingError("closed db")):
+            skipped = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(skipped["receipts"], 0)
+        after = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(after["receipts"], 0)
+
+    def test_minor_tick_survives_notice_failure(self):
+        # Round-4 minor: a raise out of _emit_notices aborted
+        # the whole tick (due incidents starved) and froze
+        # last_undeliverable at its previous value. The step is
+        # contained now, like every other tick step.
+        st = self.make_store()
+        receiver.ingest(st, make_event(), REQUIRED, REGISTRATION,
+                        now=T0)
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        with mock.patch.object(engine_mod.Engine, "_emit_notices",
+                               side_effect=RuntimeError("boom")):
+            actions = eng.tick(T0)
+        self.assertIn("send", [a["kind"] for a in actions])
+        self.assertEqual(eng.last_undeliverable, 0)
+
     def test_mi_corrupt_prs_cursor_degrades(self):
         # Round-2 M-I: a corrupt cached PR-list cursor used to crash
         # poll_cycle on every cycle. It now degrades: the stop-mode

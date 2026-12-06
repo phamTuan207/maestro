@@ -79,6 +79,15 @@ NEXT_STAGE = {"send": "resend", "resend": "escalate",
               "backup": "backup"}
 BACKUP_EVERY = 300
 
+# Round-4 minor: the bridge-outbox cursor hashes this many
+# bytes of the consumed prefix's tail, on BOTH the write side
+# (consume_bridge_outbox) and the read side (_outbox_offset) -
+# the window used to be a literal 64 in two places that could
+# drift apart. Cursors written with the old 64-byte window
+# simply fail the hash check and replay from 0, which is safe
+# (ACKs are first-wins, receipts idempotent).
+TAIL_WINDOW = 256
+
 
 def _url_line(inc):
     """Fix N13 (round 2): never emit a blank URL line; fall back to
@@ -201,14 +210,18 @@ def _apply_outbox_entry(store, entry, registration=None):
         return None
     kind = entry.get("type")
     if kind == "ack":
-        # Fix M4: the ACK is judged against the CURRENT
-        # registration, not the one pinned at insert.
-        _reresolve_registration(store, registration, iid)
         text = entry.get("text")
         if not isinstance(text, str):
+            # Round-4 minor: the text type is validated BEFORE
+            # the re-resolution below - the old order ran the
+            # store-writing re-resolve for an entry that was
+            # then discarded as malformed.
             log.warning("bridge outbox: ack for %s has non-string"
                         " text, skipping", iid)
             return None
+        # Fix M4: the ACK is judged against the CURRENT
+        # registration, not the one pinned at insert.
+        _reresolve_registration(store, registration, iid)
         store.record_ack(
             iid, text=text,
             chat_id=entry.get("chat_id"),
@@ -248,7 +261,10 @@ def _outbox_offset(store, raw, inode):
     restart at 0 (round-3 minor): after a rotation its line count
     points into a different file and skipped fresh lines; replay
     is safe for the same reason. A round-2 cursor (inode+offset
-    only) is still honored."""
+    only) is refused too (round-4 minor): without the size and
+    tail it cannot detect the copytruncate regrow it was
+    accepted under, so honoring it kept the exact hole M10
+    closed. A negative offset is likewise refused."""
     raw_cursor = store.get_cursor("bridge_outbox_cursor")
     if raw_cursor:
         try:
@@ -256,16 +272,20 @@ def _outbox_offset(store, raw, inode):
             if int(data["inode"]) != inode:
                 return 0
             offset = int(data["offset"])
-            if offset > len(raw):
+            if offset < 0 or offset > len(raw):
                 return 0
             size = data.get("size")
-            if size is not None and len(raw) < int(size):
-                return 0
             tail = data.get("tail")
-            if tail is not None:
-                window = raw[max(0, offset - 64):offset]
-                if hashlib.sha256(window).hexdigest() != tail:
-                    return 0
+            if size is None or tail is None:
+                log.warning("bridge outbox cursor lacks the"
+                            " size/tail integrity fields;"
+                            " replaying from 0")
+                return 0
+            if len(raw) < int(size):
+                return 0
+            window = raw[max(0, offset - TAIL_WINDOW):offset]
+            if hashlib.sha256(window).hexdigest() != tail:
+                return 0
             return offset
         except (ValueError, KeyError, TypeError):
             return 0
@@ -298,8 +318,9 @@ def consume_bridge_outbox(store, path, registration=None):
     a hash of the consumed prefix's tail, so an in-place
     truncate+regrow (copytruncate) restarts at 0 instead of
     skipping the new head (fix M10); the file is snapshotted
-    (stat first, then read exactly that many bytes) so a rotation
-    mid-read cannot store a cursor describing different bytes;
+    (opened first, then fstat on the handle - round-4 minor -
+    and exactly that many bytes read) so a rotation mid-read
+    cannot store a cursor describing different bytes;
     and a TRANSIENT store failure (sqlite OperationalError, e.g.
     the DB briefly locked past busy_timeout) stops the consume
     WITHOUT advancing past the entry, so a valid ACK is retried
@@ -307,21 +328,22 @@ def consume_bridge_outbox(store, path, registration=None):
     """
     result = {"acks": 0, "receipts": 0}
     path = Path(path)
-    if not path.exists():
-        return result
     try:
-        snapshot = path.stat()
-    except OSError:
-        return result
-    inode = snapshot.st_ino
-    try:
-        with open(path, "rb") as handle:
-            raw = handle.read(snapshot.st_size)
+        handle = open(path, "rb")
     except FileNotFoundError:
-        return result  # rotated away between stat and open
+        return result
     # Any other OSError (e.g. the path is a directory) propagates:
     # intake must fail loudly so the drivers report it (fix M7),
     # not silently consume nothing.
+    with handle:
+        # Round-4 minor: stat the OPEN handle - the old
+        # stat-then-open pair had a TOCTOU window where a
+        # rotation between the two paired the old inode/size
+        # with the new file's bytes, and the cursor then
+        # described a file that was never read.
+        snapshot = os.fstat(handle.fileno())
+        inode = snapshot.st_ino
+        raw = handle.read(snapshot.st_size)
     offset = _outbox_offset(store, raw, inode)
     chunk = raw[offset:]
     if chunk and not chunk.endswith(b"\n"):
@@ -348,7 +370,19 @@ def consume_bridge_outbox(store, path, registration=None):
             continue
         try:
             applied = _apply_outbox_entry(store, entry, registration)
-        except sqlite3.OperationalError:
+        except (sqlite3.InterfaceError, sqlite3.ProgrammingError):
+            # Round-4 minor: a closed connection or cross-thread
+            # misuse is deterministic for this entry, not
+            # transient - treating it as transient wedged intake
+            # behind the same entry on every consume forever.
+            log.exception("bridge outbox: entry hit a permanent"
+                          " store error, skipping")
+            consumed = line_end
+            continue
+        except sqlite3.DatabaseError:
+            # OperationalError (locked past busy_timeout) and
+            # other transient DatabaseErrors: stop WITHOUT
+            # advancing, so the entry is retried next consume.
             log.exception("bridge outbox: transient store failure;"
                           " this entry is retried next consume")
             break
@@ -365,7 +399,8 @@ def consume_bridge_outbox(store, path, registration=None):
     store.set_cursor("bridge_outbox_cursor", json.dumps(
         {"inode": inode, "offset": new_offset, "size": len(raw),
          "tail": hashlib.sha256(
-             raw[max(0, new_offset - 64):new_offset]).hexdigest()}))
+             raw[max(0, new_offset - TAIL_WINDOW):new_offset]
+         ).hexdigest()}))
     return result
 
 
@@ -398,11 +433,16 @@ class Engine:
         self.oncall_chat = _clean_chat(
             oncall_chat or os.environ.get(
                 "GATE_SIGNAL_ONCALL_CHAT")) or self.coordinator_chat
-        if self.coordinator_chat is None:
+        if self.coordinator_chat is None \
+                and self.oncall_chat is None:
             # Fix M-F (round 2): fail loud - with no coordinator (or
             # on-call) chat configured, escalation stages are
             # undeliverable; they are never silently re-targeted to
-            # the author's chat.
+            # the author's chat. Round-4 minor: the warning used
+            # to fire whenever the coordinator chat alone was
+            # unset, claiming takeover/backup undeliverable even
+            # when an on-call chat WAS configured and those
+            # stages deliver fine.
             log.warning("GATE_SIGNAL_COORDINATOR_CHAT is not set:"
                         " escalate/takeover/backup stages will be"
                         " UNDELIVERABLE")
@@ -422,7 +462,15 @@ class Engine:
         # due"). The count is tracked per tick and surfaced by
         # both mains.
         self._undeliverable_count = 0
-        actions.extend(self._emit_notices(now))
+        # Round-4 minor: _emit_notices is wrapped like every
+        # other tick step - a raise out of it used to skip the
+        # due-incident loop AND the last_undeliverable update,
+        # so the drivers reported a stale count (or none).
+        try:
+            actions.extend(self._emit_notices(now))
+        except Exception:
+            log.exception("tick: notice emission failed,"
+                          " continuing with due incidents")
         for inc in self.store.due_incidents(now):
             # Fix B9: per-incident isolation — one poisoned row must
             # never abort the tick and starve every other incident.
@@ -466,6 +514,27 @@ class Engine:
         if inc is None:
             self.store.mark_notice_emitted(row["id"])
             return None
+        # Round-4 minor: the notice goes to the registration
+        # CURRENT at emission, not the chat pinned at insert -
+        # after a registration move it landed in a chat the
+        # author no longer owns. (_reresolve_registration does
+        # not apply here: it maintains only open/acked rows,
+        # whose ACK power is live; a resolved incident's notice
+        # still needs the current target. The null source stays
+        # exempt, as there.)
+        target_chat = inc["target_chat"]
+        if self.registration is not None and not isinstance(
+                self.registration,
+                registration_mod.NullRegistrationSource):
+            try:
+                _author, target_chat = registration_mod.resolve(
+                    self.registration, inc["repo_id"],
+                    inc["pr_number"])
+            except Exception:
+                log.exception("notice for %s: registration"
+                              " resolution failed; using the"
+                              " stored target", inc["id"])
+                target_chat = inc["target_chat"]
         if row["kind"] == "resolved_notice":
             message = "RESOLVED %s green, no action needed" % inc["id"]
         else:
@@ -473,12 +542,12 @@ class Engine:
                        " no action needed" % inc["id"])
         action = {
             "incident_id": inc["id"], "kind": row["kind"],
-            "author": inc["author"], "target_chat": inc["target_chat"],
+            "author": inc["author"], "target_chat": target_chat,
             "repo": inc["repo"], "pr": inc["pr_number"],
             "check": inc["check_name"], "at": now,
             "message": message,
         }
-        if _clean_chat(inc["target_chat"]) is None:
+        if _clean_chat(target_chat) is None:
             # Undeliverable (B2 ruling): no chat to notify; the
             # notice is recorded as such, never sent nowhere.
             # (Fix M5: a blank stored chat is no chat.)
@@ -582,9 +651,15 @@ class Engine:
                     log.exception("send failed for %s stage %s;"
                                   " firing will retry next tick",
                                   inc["id"], stage)
-                    self.store.record_delivery(
-                        inc["id"], stage + "_failed", now,
-                        detail=due_key)
+                    # Round-4 minor: the failure audit row is
+                    # written once per firing - a permanently
+                    # failing sender used to add one identical
+                    # row per tick, forever.
+                    if not self.store.delivery_exists_for(
+                            inc["id"], stage + "_failed", due_key):
+                        self.store.record_delivery(
+                            inc["id"], stage + "_failed", now,
+                            detail=due_key)
                     break
                 self.store.record_delivery(inc["id"], stage, now,
                                            detail=due_key)
@@ -660,6 +735,9 @@ def main():
                         help="who took over (with --takeover)")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
+    # Round-4 minor: resolve symlinks once so the db, its lock
+    # and the default outbox all name the same real files.
+    args.db = os.path.realpath(args.db)
     logging.basicConfig(level=logging.INFO)
     # Round-3 minor: a bare --db filename has dirname "" and
     # makedirs("") raised; only create a directory when named.
@@ -697,10 +775,13 @@ def main():
               " GATE_SIGNAL_REGISTRATION_FILE); incidents will be"
               " recorded but UNDELIVERABLE (fix RB2)",
               file=sys.stderr)
-    problem = getattr(registration, "startup_problem", None)
-    if problem is not None and problem():
+    # Round-4 minor: startup_problem() is called ONCE (it logs
+    # and re-reads the file; the old code called it twice).
+    problem = registration.startup_problem() \
+        if hasattr(registration, "startup_problem") else None
+    if problem:
         print("WARNING: %s; incidents will be recorded but"
-              " UNDELIVERABLE until it is fixed" % problem(),
+              " UNDELIVERABLE until it is fixed" % problem,
               file=sys.stderr)
     eng = Engine(store, registration=registration)
     outbox = args.bridge_outbox or str(
