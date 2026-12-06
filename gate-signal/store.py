@@ -722,6 +722,22 @@ class Store:
             " '%:undeliverable') LIMIT 1", (iid,))
         return cur.fetchone() is not None
 
+    def has_attested_delivery(self, iid):
+        """True when a real delivery firing exists for the
+        incident: a delivery row for a ladder stage that is not
+        an ':undeliverable' audit row (round-6 N2). A bridge
+        receipt counts as proof of delivery only when it
+        corresponds to such a row - the engine records one for
+        every send its sender accepted, so a receipt with no
+        delivery row behind it attests nothing."""
+        cur = self.conn.execute(
+            "SELECT 1 FROM deliveries WHERE incident_id = ?"
+            " AND kind IN ('send', 'resend', 'escalate',"
+            " 'takeover', 'backup', 'remind')"
+            " AND (detail IS NULL OR detail NOT LIKE"
+            " '%:undeliverable') LIMIT 1", (iid,))
+        return cur.fetchone() is not None
+
     def delivery_time_any(self, iid, kind):
         """The earliest `at` recorded for a delivery kind, any
         detail (round-5 minor: the engine's receipt stamp used

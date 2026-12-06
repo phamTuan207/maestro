@@ -203,14 +203,24 @@ def _apply_outbox_entry(store, entry, registration=None):
     entry is skipped. Round-5 minor: a REJECTED ack used to
     return "ack" too, so the intake summary counted it as
     applied - rejected ACKs are now counted separately."""
+    applied, _reason = _apply_outbox_entry_detailed(
+        store, entry, registration)
+    return applied
+
+
+def _apply_outbox_entry_detailed(store, entry, registration=None):
+    """_apply_outbox_entry plus the record_ack rejection reason
+    (round-6 N3: the consumer defers a no-receipt rejection to
+    the end of the pass, which needs to tell it apart from a
+    final rejection). Returns (applied, reason)."""
     if not isinstance(entry, dict):
         log.warning("bridge outbox: skipping non-object entry")
-        return None
+        return None, None
     iid = entry.get("incident_id")
     if not isinstance(iid, str) or not iid:
         log.warning("bridge outbox: entry without a string"
                     " incident_id, skipping")
-        return None
+        return None, None
     kind = entry.get("type")
     if kind == "ack":
         text = entry.get("text")
@@ -221,11 +231,11 @@ def _apply_outbox_entry(store, entry, registration=None):
             # then discarded as malformed.
             log.warning("bridge outbox: ack for %s has non-string"
                         " text, skipping", iid)
-            return None
+            return None, None
         # Fix M4: the ACK is judged against the CURRENT
         # registration, not the one pinned at insert.
         _reresolve_registration(store, registration, iid)
-        accepted, _reason = store.record_ack(
+        accepted, reason = store.record_ack(
             iid, text=text,
             chat_id=entry.get("chat_id"),
             sender_id=entry.get("sender_id"),
@@ -233,41 +243,67 @@ def _apply_outbox_entry(store, entry, registration=None):
                 entry.get("sender_verified")),
             msg_ts=entry.get("msg_ts"),
             replied_to_id=entry.get("reply_to"))
-        return "ack" if accepted else "ack_rejected"
+        return ("ack" if accepted else "ack_rejected"), reason
     if kind == "receipt":
         # Fix B3 (round 5): the receipt timestamp is validated
-        # and normalized HERE, at intake. A non-string or
-        # unparseable `at` used to be stored raw (or crash the
-        # stamp later): the resend-skip path stamped it into
-        # sent_at, and record_ack then raised ValueError on
-        # every genuine ACK for the incident - the obligation
-        # could never close. Unparseable falls back to the
-        # intake time; a future stamp is clamped to it (a
+        # HERE, at intake. A non-string or unparseable `at`
+        # used to be stored raw (or crash the stamp later): the
+        # resend-skip path stamped it into sent_at, and
+        # record_ack then raised ValueError on every genuine
+        # ACK for the incident - the obligation could never
+        # close. A receipt for an unknown incident is logged
+        # and skipped, never stored.
+        # Round-6 N2: round 5's fallback (an unparseable `at`
+        # becomes the intake time) overshot - it converted a
+        # garbage receipt into FRESH delivery proof: the
+        # resend-skip stamped sent_at from it and the ACK gate
+        # accepted, with zero engine sender calls behind it. A
+        # receipt whose timestamp cannot be parsed is evidence
+        # of nothing and is now SKIPPED, never stored. A
+        # receipt also counts only when it corresponds to a
+        # real delivery: with no attested delivery row for the
+        # incident (Store.has_attested_delivery) it is skipped
+        # and distinctly logged, so a stray or pre-delivery
+        # receipt can never arm the ACK gate for a send it did
+        # not attest. A parseable stamp before the incident's
+        # detected_at cannot attest its delivery either. A
+        # future stamp is still clamped to the intake time (a
         # receipt cannot prove a delivery that has not
-        # happened yet). A receipt for an unknown incident is
-        # logged and skipped, never stored.
+        # happened yet).
         at = entry.get("at")
         normalized = store_mod.normalize_ts(at) \
             if isinstance(at, str) else None
         if normalized is None:
-            if at is not None:
-                log.warning("bridge outbox: receipt for %s has"
-                            " an unparseable at %r; stamping the"
-                            " intake time instead", iid, at)
-            normalized = store_mod.now_ts()
-        elif normalized > store_mod.now_ts():
+            log.warning("bridge outbox: receipt for %s has a"
+                        " non-string or unparseable at %r;"
+                        " skipping it (a receipt that cannot be"
+                        " dated attests no delivery)", iid, at)
+            return None, None
+        inc = store.get_incident(iid)
+        if inc is None:
+            log.warning("bridge outbox: receipt for unknown"
+                        " incident %s, skipping", iid)
+            return None, None
+        if not store.has_attested_delivery(iid):
+            log.warning("bridge outbox: receipt for %s has no"
+                        " delivery to attest (no delivery row on"
+                        " file); skipping it", iid)
+            return None, None
+        if inc["detected_at"] and normalized < inc["detected_at"]:
+            log.warning("bridge outbox: receipt for %s is"
+                        " stamped %s, before the incident was"
+                        " detected (%s); skipping it",
+                        iid, normalized, inc["detected_at"])
+            return None, None
+        if normalized > store_mod.now_ts():
             log.warning("bridge outbox: receipt for %s is"
                         " stamped in the future (%s); clamping"
                         " to the intake time", iid, normalized)
             normalized = store_mod.now_ts()
-        if store.get_incident(iid) is None:
-            log.warning("bridge outbox: receipt for unknown"
-                        " incident %s, skipping", iid)
-            return None
         store.record_delivery(iid, "receipt", normalized)
-        return "receipt"
+        return "receipt", None
     log.warning("bridge outbox: unknown entry type %r, skipping", kind)
-    return None
+    return None, None
 
 
 def _outbox_offset(store, raw, inode):
@@ -366,6 +402,12 @@ def consume_bridge_outbox(store, path, registration=None):
     the DB briefly locked past busy_timeout) stops the consume
     WITHOUT advancing past the entry, so a valid ACK is retried
     next consume instead of being lost like a poisoned line.
+
+    Round-6 N3: an ACK rejected only because its bridge receipt
+    has not been recorded yet is deferred to the end of the
+    pass and re-judged after all receipts in the pass are on
+    file, so an ACK line that precedes its receipt line in the
+    same file is not permanently lost.
     """
     result = {"acks": 0, "receipts": 0, "acks_rejected": 0}
     path = Path(path)
@@ -386,15 +428,28 @@ def consume_bridge_outbox(store, path, registration=None):
         inode = snapshot.st_ino
         raw = handle.read(snapshot.st_size)
     offset = _outbox_offset(store, raw, inode)
+    deferred_acks = []  # round-6 N3, see apply_entry
 
-    def apply_entry(entry):
+    def apply_entry(entry, allow_defer=True, line_start=0):
         """Apply one parsed entry and count it. Returns False
         when the consume must stop WITHOUT advancing past the
         entry (a transient store failure; the entry is retried
-        next consume)."""
+        next consume).
+
+        Round-6 N3: an ACK rejected ONLY for "no bridge receipt
+        on file" is not final on first sight - when the ACK
+        line precedes its receipt line in the same pass, the
+        round-5 order (apply strictly in file order, advance
+        the cursor past the rejection) lost a genuine ACK
+        permanently and silently. Such ACKs are deferred and
+        re-judged once at the end of the pass, after every
+        receipt in the pass has been recorded; only the
+        re-judged verdict is counted. (record_ack logs each
+        attempt in the acks table, so both judgements stay
+        auditable.)"""
         try:
-            applied = _apply_outbox_entry(store, entry,
-                                          registration)
+            applied, reason = _apply_outbox_entry_detailed(
+                store, entry, registration)
         except (sqlite3.InterfaceError, sqlite3.ProgrammingError):
             # Round-4 minor: a closed connection or cross-thread
             # misuse is deterministic for this entry, not
@@ -421,6 +476,10 @@ def consume_bridge_outbox(store, path, registration=None):
             return True
         except Exception:
             log.exception("bridge outbox: entry failed, skipping")
+            return True
+        if allow_defer and applied == "ack_rejected" \
+                and reason == "no bridge receipt on file":
+            deferred_acks.append((entry, line_start))
             return True
         if applied == "ack":
             result["acks"] += 1
@@ -456,7 +515,7 @@ def consume_bridge_outbox(store, path, registration=None):
             log.warning("bridge outbox: skipping non-JSON line")
             consumed = line_end
             continue
-        if not apply_entry(entry):
+        if not apply_entry(entry, line_start=consumed):
             stopped = True
             break
         consumed = line_end
@@ -475,8 +534,20 @@ def consume_bridge_outbox(store, path, registration=None):
                 tail.decode("utf-8", "replace").strip())
         except ValueError:
             entry = None
-        if isinstance(entry, dict) and apply_entry(entry):
+        if isinstance(entry, dict) and apply_entry(
+                entry, allow_defer=False):
             new_offset = len(raw)
+    if deferred_acks and not stopped:
+        # Round-6 N3: re-judge the deferred ACKs now that every
+        # receipt in this pass (including a complete tail line)
+        # is on file. A transient failure here rolls the cursor
+        # back to the first unretried ACK line, so it is retried
+        # next consume like any other transient entry.
+        for entry, line_start in deferred_acks:
+            if not apply_entry(entry, allow_defer=False):
+                new_offset = offset + line_start
+                stopped = True
+                break
     store.set_cursor("bridge_outbox_cursor", json.dumps(
         {"inode": inode, "offset": new_offset, "size": len(raw),
          "tail": hashlib.sha256(
