@@ -1135,7 +1135,11 @@ class GateSignalTest(unittest.TestCase):
             {"type": "receipt", "incident_id": inc["id"],
              "at": "2999-01-01T00:00:00Z"}) + "\n", encoding="utf-8")
         result = engine_mod.consume_bridge_outbox(st, outbox2)
-        self.assertEqual(result["receipts"], 1)
+        # Structural round: the pre-delivery receipt was held provisionally and
+        # is NOT cleared when the ts(10) receipt records; it attests on its own
+        # in the same pass's driver (an earlier receipt can lower the
+        # receipt-governs bar), so two receipt rows are recorded in that pass.
+        self.assertEqual(result["receipts"], 2)
         stamps = [r["at"] for r in st.conn.execute(
             "SELECT at FROM deliveries WHERE kind = 'receipt'")]
         self.assertTrue(
@@ -1191,7 +1195,11 @@ class GateSignalTest(unittest.TestCase):
             {"type": "receipt", "incident_id": iid,
              "at": ts(10)}) + "\n", encoding="utf-8")
         result = engine_mod.consume_bridge_outbox(st, outbox2)
-        self.assertEqual(result["receipts"], 1)
+        # Structural round: the pre-delivery receipt was held provisionally and
+        # is NOT cleared when the ts(10) receipt records; it attests on its own
+        # in the same pass's driver (an earlier receipt can lower the
+        # receipt-governs bar), so two receipt rows are recorded in that pass.
+        self.assertEqual(result["receipts"], 2)
         accepted, reason = st.record_ack(
             iid, text="ACK " + iid, chat_id="momo-main",
             sender_id="momo", sender_verified=True, msg_ts=ts(42))
@@ -1242,9 +1250,9 @@ class GateSignalTest(unittest.TestCase):
         # in file order: the ACK was rejected (no receipt yet)
         # and the cursor advanced past it - permanently
         # consumed, never re-judged, the author never told to
-        # re-ACK. A no-receipt rejection is now deferred to
-        # the end of the consume pass and re-judged after the
-        # pass's receipts are recorded.
+        # re-ACK. A no-receipt rejection is now held as a provisional judgement
+        # at first judgement and re-judged by the driver at the end of the same
+        # pass, after the pass's receipts are recorded.
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
         iid = inc["id"]
@@ -1268,7 +1276,10 @@ class GateSignalTest(unittest.TestCase):
         # nothing (the ACK is not double-judged into a late).
         result = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(result, {"acks": 0, "receipts": 0,
-                                  "acks_rejected": 0})
+                                  "acks_rejected": 0,
+                                  "provisional_transitioned": 0,
+                                  "resolved_from_unresolved": 0,
+                                  "unresolved_total": 0})
         self.assertEqual(st.get_incident(iid)["status"], "acked")
 
     def test_rt92_ack_no_receipt_pends_across_passes(self):
@@ -1280,11 +1291,10 @@ class GateSignalTest(unittest.TestCase):
         # final in its own pass and the line consumed; when
         # the receipt arrived, the genuine ACK was gone.
         # _ack_not_yet_final already classified the no-receipt
-        # reason as not-yet-final, but only rows already in
-        # pending_acks benefited. A first judgement now pends
-        # on that reason too, under the same bounded
-        # discipline, and resolves exactly once when the
-        # receipt attests - no second ACK from the author.
+        # reason as not-yet-final. A first judgement now is held
+        # as a provisional judgement on that reason too, under the
+        # same bounded discipline, and resolves exactly once when
+        # the receipt attests - no second ACK from the author.
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
         iid = inc["id"]
@@ -1294,16 +1304,20 @@ class GateSignalTest(unittest.TestCase):
              "text": "ACK " + iid, "chat_id": "momo-main",
              "sender_id": "momo", "sender_verified": True,
              "msg_ts": ts(42)}) + "\n", encoding="utf-8")
-        # Pass 1: the ACK defers, re-judges, still finds no
-        # receipt - and PENDS instead of counting a rejection.
+        # Pass 1: the ACK is held as a provisional judgement, re-judged by the
+        # driver, still finds no receipt - and stays waiting instead of
+        # counting a rejection.
         first = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(first, {"acks": 0, "receipts": 0,
-                                 "acks_rejected": 0})
-        self.assertEqual(len(st.list_pending_acks()), 1)
+                                 "acks_rejected": 0,
+                                 "provisional_transitioned": 0,
+                                 "resolved_from_unresolved": 0,
+                                 "unresolved_total": 0})
+        self.assertEqual(len(st.list_provisional("ack")), 1)
         self.assertEqual(st.get_incident(iid)["status"], "open")
         # Pass 2: the receipt line lands (appended after the
         # consumed ACK line). It attests against the delivery
-        # row, then the pending ACK is re-judged and accepted.
+        # row, then the provisional ACK is re-judged and accepted.
         with open(outbox, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(
                 {"type": "receipt", "incident_id": iid,
@@ -1313,11 +1327,14 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(second["acks"], 1)
         self.assertEqual(second["acks_rejected"], 0)
         self.assertEqual(st.get_incident(iid)["status"], "acked")
-        self.assertEqual(st.list_pending_acks(), [])
+        self.assertEqual(st.list_provisional("ack"), [])
         # Pass 3: nothing is re-judged or double-counted.
         third = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(third, {"acks": 0, "receipts": 0,
-                                 "acks_rejected": 0})
+                                 "acks_rejected": 0,
+                                 "provisional_transitioned": 0,
+                                 "resolved_from_unresolved": 0,
+                                 "unresolved_total": 0})
         self.assertEqual(st.get_incident(iid)["status"], "acked")
 
     def test_s2r71_deferred_ack_survives_early_stop(self):
@@ -1328,9 +1345,13 @@ class GateSignalTest(unittest.TestCase):
         # the cursor had already passed the deferred ACK's
         # line: the ACK was counted in NO pass and never
         # re-read - a genuine ACK lost silently, worse than
-        # round 5's counted rejection. The cursor now rolls
-        # back to the earliest deferred ACK line, so the next
-        # pass re-judges it.
+        # round 5's counted rejection.
+        # Structural round: the deferred-ACK mechanism is gone; the ACK is a
+        # durable provisional row from first judgement, and the driver runs
+        # even on the stopped pass, so because the receipt line was consumed
+        # BEFORE the transient stop, the ACK now resolves in pass 1 itself
+        # (never lost, counted exactly once, and no longer dependent on a
+        # cursor rollback).
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
         iid = inc["id"]
@@ -1371,28 +1392,23 @@ class GateSignalTest(unittest.TestCase):
             first = engine_mod.consume_bridge_outbox(st, outbox)
         finally:
             st.record_ack = real_ack
-        # Pass 1: the receipt landed, neither ACK resolved, and
-        # the deferred ACK was NOT counted as rejected.
-        self.assertEqual(first, {"acks": 0, "receipts": 1,
-                                 "acks_rejected": 0})
-        self.assertEqual(st.get_incident(iid)["status"], "open")
+        # Pass 1: the receipt landed, the driver resolved the provisional ACK
+        # on the stopped pass itself, and the second incident's ACK stopped
+        # before being consumed.
+        self.assertEqual(first, {"acks": 1, "receipts": 1,
+                                 "acks_rejected": 0,
+                                 "provisional_transitioned": 0,
+                                 "resolved_from_unresolved": 0,
+                                 "unresolved_total": 0})
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
         self.assertTrue(st.delivery_exists(iid, "receipt"))
-        # Pass 2: the deferred ACK is re-read and accepted.
-        # Round-9 RT9-2 expectation change (named): the second
-        # incident's ACK (never receipted) used to be rejected
-        # and counted exactly once here; a re-judged no-receipt
-        # ACK now PENDS across passes instead (it resolves if
-        # its receipt ever lands, else expires uncounted), so
-        # pass 2 counts no rejection and the ACK sits in
-        # pending_acks. This test's subject - the deferred ACK
-        # surviving the early stop - is unchanged. (The re-read
-        # receipt line's summary counting is R7-m3's pin, not
-        # this one's.)
+        # Pass 2: the second incident's ACK line is re-read and held
+        # provisionally (never receipted); the first incident stays acked.
         second_result = engine_mod.consume_bridge_outbox(
             st, outbox)
-        self.assertEqual(second_result["acks"], 1)
+        self.assertEqual(second_result["acks"], 0)
         self.assertEqual(second_result["acks_rejected"], 0)
-        pending = st.list_pending_acks()
+        pending = st.list_provisional("ack")
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["incident_id"], iid2)
         self.assertEqual(st.get_incident(iid)["status"], "acked")
@@ -1438,14 +1454,17 @@ class GateSignalTest(unittest.TestCase):
             first = engine_mod.consume_bridge_outbox(st, outbox)
         finally:
             st.record_delivery = real_delivery
-        # Pass 1: nothing resolved and the deferred ACK was NOT
-        # judged-and-rejected ahead of its receipt.
+        # Pass 1: the ACK was already a durable provisional row when the tail
+        # receipt failed transiently, so the driver simply could not resolve it
+        # yet; the tail stays unconsumed and lands next pass.
         self.assertEqual(first, {"acks": 0, "receipts": 0,
-                                 "acks_rejected": 0})
+                                 "acks_rejected": 0,
+                                 "provisional_transitioned": 0,
+                                 "resolved_from_unresolved": 0,
+                                 "unresolved_total": 0})
         self.assertEqual(st.get_incident(iid)["status"], "open")
         self.assertFalse(st.delivery_exists(iid, "receipt"))
-        # Pass 2: the tail receipt lands and the re-read ACK is
-        # accepted.
+        # Pass 2: the tail receipt lands and the provisional ACK is accepted.
         second_result = engine_mod.consume_bridge_outbox(
             st, outbox)
         self.assertEqual(second_result["acks"], 1)
@@ -1476,7 +1495,7 @@ class GateSignalTest(unittest.TestCase):
         first = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(first["receipts"], 0)
         self.assertFalse(st.delivery_exists(iid, "receipt"))
-        self.assertEqual(len(st.list_pending_receipts()), 1)
+        self.assertEqual(len(st.list_provisional("receipt")), 1)
         # While pending it proves nothing: no receipt row, no
         # sent_at stamp, and the ACK is judged and rejected.
         accepted, _reason = st.record_ack(
@@ -1494,7 +1513,7 @@ class GateSignalTest(unittest.TestCase):
         second = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(second["receipts"], 1)
         self.assertTrue(st.delivery_exists(iid, "receipt"))
-        self.assertEqual(st.list_pending_receipts(), [])
+        self.assertEqual(st.list_provisional("receipt"), [])
         accepted, reason = st.record_ack(
             iid, text="ACK " + iid, chat_id="momo-main",
             sender_id="momo", sender_verified=True, msg_ts=ts(42))
@@ -1516,10 +1535,10 @@ class GateSignalTest(unittest.TestCase):
             {"type": "receipt", "incident_id": iid,
              "at": ts(5)}) + "\n", encoding="utf-8")
         engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(len(st.list_pending_receipts()), 1)
+        self.assertEqual(len(st.list_provisional("receipt")), 1)
         # Registration heals and the send delivers for real:
         # sent_at is stamped, a delivery row exists - but the
-        # receipt is still only pending.
+        # receipt is still only provisional.
         st.update_incident(iid, author="momo",
                            target_chat="momo-main")
         sent = []
@@ -1542,19 +1561,12 @@ class GateSignalTest(unittest.TestCase):
         self.assertTrue(accepted, reason)
 
     def test_s2r72_pending_receipt_expires_uncounted(self):
-        # Round-7 S2-R7-2: the pending hold is BOUNDED. A
-        # receipt whose delivery row never appears expires
-        # uncounted - after PENDING_RECEIPT_MAX_PASSES consume
-        # passes, or at the next re-check once the incident's
-        # ladder completes - and never becomes a delivery row.
-        # Round-8 S2-R8-2 (assertion change, strengthening):
-        # the expiry boundary is pinned EXACTLY. The creating
-        # pass is the first counted pass, so the effective
-        # lifetime is the bound plus one: the receipt is still
-        # pending after 20 consume passes in total and is
-        # dropped at the 21st, when its pass count exceeds
-        # PENDING_RECEIPT_MAX_PASSES. (Round 7's pin only
-        # asserted it was gone within bound+2 passes.)
+        # Structural round (RT10-1 + Sol C3/C5): the provisional hold is
+        # BOUNDED, and at the bound the row TRANSITIONS to `unresolved` - it is
+        # not dropped, and ladder completion no longer expires it either. The
+        # pin is now: still waiting after 20 total passes; at the 21st it
+        # transitions to unresolved, uncounted at every step; never becomes a
+        # delivery row.
         st = self.make_store()
         result = receiver.ingest(st, make_event(), REQUIRED,
                                  REGISTRATION, now=T0)
@@ -1564,22 +1576,22 @@ class GateSignalTest(unittest.TestCase):
             {"type": "receipt", "incident_id": iid,
              "at": ts(5)}) + "\n", encoding="utf-8")
         engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(len(st.list_pending_receipts()), 1)
+        self.assertEqual(len(st.list_provisional("receipt", "waiting")), 1)
         total = 0
-        for _ in range(engine_mod.PENDING_RECEIPT_MAX_PASSES - 1):
+        for _ in range(engine_mod.PROVISIONAL_MAX_WAITING_PASSES - 2):
             total += engine_mod.consume_bridge_outbox(
                 st, outbox)["receipts"]
-        # 20 consume passes in total: still pending, uncounted.
+        # 20 consume passes in total: still waiting, uncounted.
         self.assertEqual(total, 0)
-        self.assertEqual(len(st.list_pending_receipts()), 1)
-        # The 21st pass drops it, still uncounted.
+        self.assertEqual(len(st.list_provisional("receipt", "waiting")), 1)
+        # The 21st pass transitions it to unresolved, still uncounted.
         total += engine_mod.consume_bridge_outbox(
             st, outbox)["receipts"]
         self.assertEqual(total, 0)
-        self.assertEqual(st.list_pending_receipts(), [])
+        self.assertEqual(st.list_provisional("receipt", "waiting"), [])
+        self.assertEqual(len(st.list_provisional("receipt", "unresolved")), 1)
         self.assertFalse(st.delivery_exists(iid, "receipt"))
-        # Ladder completion expires a pending receipt at the
-        # next re-check, long before the pass bound.
+        # Ladder completion never deletes an undecided provisional row.
         result2 = receiver.ingest(st, make_event(run_id=778),
                                    REQUIRED, REGISTRATION, now=T0)
         iid2 = result2["incident"]["id"]
@@ -1588,11 +1600,11 @@ class GateSignalTest(unittest.TestCase):
             {"type": "receipt", "incident_id": iid2,
              "at": ts(5)}) + "\n", encoding="utf-8")
         engine_mod.consume_bridge_outbox(st, outbox2)
-        self.assertEqual(len(st.list_pending_receipts()), 1)
+        self.assertEqual(len(st.list_provisional("receipt", "waiting")), 1)
         st.update_incident(iid2, green_at=ts(60),
                            status="self_resolved")
         engine_mod.consume_bridge_outbox(st, outbox2)
-        self.assertEqual(st.list_pending_receipts(), [])
+        self.assertEqual(len(st.list_provisional("receipt", "waiting")), 1)
         self.assertFalse(st.delivery_exists(iid2, "receipt"))
 
     def test_rt81_ack_in_crash_window_deferred_until_retry(self):
@@ -1624,9 +1636,12 @@ class GateSignalTest(unittest.TestCase):
         # Pass 1: the receipt pends and the ACK pends - neither
         # is counted, and the incident is still open.
         self.assertEqual(first, {"acks": 0, "receipts": 0,
-                                 "acks_rejected": 0})
-        self.assertEqual(len(st.list_pending_receipts()), 1)
-        self.assertEqual(len(st.list_pending_acks()), 1)
+                                 "acks_rejected": 0,
+                                 "provisional_transitioned": 0,
+                                 "resolved_from_unresolved": 0,
+                                 "unresolved_total": 0})
+        self.assertEqual(len(st.list_provisional("receipt")), 1)
+        self.assertEqual(len(st.list_provisional("ack")), 1)
         self.assertEqual(st.get_incident(iid)["status"], "open")
         self.assertIsNone(st.get_incident(iid)["sent_at"])
         # The retry tick re-sends (the accepted duplicate) and
@@ -1644,11 +1659,14 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(second["acks"], 1)
         self.assertEqual(second["acks_rejected"], 0)
         self.assertEqual(st.get_incident(iid)["status"], "acked")
-        self.assertEqual(st.list_pending_acks(), [])
+        self.assertEqual(st.list_provisional("ack"), [])
         # Pass 3: nothing is re-judged or double-counted.
         third = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(third, {"acks": 0, "receipts": 0,
-                                 "acks_rejected": 0})
+                                 "acks_rejected": 0,
+                                 "provisional_transitioned": 0,
+                                 "resolved_from_unresolved": 0,
+                                 "unresolved_total": 0})
         self.assertEqual(st.get_incident(iid)["status"], "acked")
 
     def test_rt91_pending_ack_rejudged_at_production_timing(self):
@@ -1665,10 +1683,16 @@ class GateSignalTest(unittest.TestCase):
         # it answered: the attested receipt (ts(5)) proves the
         # original delivery predates the ACK (ts(42)), so the
         # ACK is accepted even though the retry stamped
-        # sent_at at ts(120). Negative control in the same
-        # shape: an ACK stamped ts(3), BEFORE the attested
-        # delivery, is still finally rejected at the re-judge
-        # and counted exactly once - the gate did not weaken.
+        # sent_at at ts(120).
+        # Structural round (Sol C1/C7): an ACK stamped ts(3)
+        # predates the earliest attested receipt (ts(5)) but
+        # does NOT predate detected_at (ts(0)), and the receipt
+        # set is not provably closed (an earlier receipt can
+        # still arrive), so the verdict is NOT a final
+        # rejection: the ACK waits as a provisional judgement.
+        # It is never accepted unless an attested receipt at
+        # or before ts(3) arrives - the gate does not weaken;
+        # only the finality changes.
         st = self.make_store()
         result = receiver.ingest(st, make_event(), REQUIRED,
                                  REGISTRATION, now=T0)
@@ -1689,9 +1713,12 @@ class GateSignalTest(unittest.TestCase):
         # Pass 1 (pre-retry): the receipt and both ACKs pend;
         # nothing is counted.
         self.assertEqual(first, {"acks": 0, "receipts": 0,
-                                 "acks_rejected": 0})
-        self.assertEqual(len(st.list_pending_receipts()), 1)
-        self.assertEqual(len(st.list_pending_acks()), 2)
+                                 "acks_rejected": 0,
+                                 "provisional_transitioned": 0,
+                                 "resolved_from_unresolved": 0,
+                                 "unresolved_total": 0})
+        self.assertEqual(len(st.list_provisional("receipt")), 1)
+        self.assertEqual(len(st.list_provisional("ack")), 2)
         self.assertIsNone(st.get_incident(iid)["sent_at"])
         # The retry tick runs at wall-clock ts(120) - AFTER
         # both ACKs' msg_ts - and stamps sent_at then. (The
@@ -1704,20 +1731,25 @@ class GateSignalTest(unittest.TestCase):
         self.assertIn("send", kinds)
         self.assertEqual(st.get_incident(iid)["sent_at"],
                          ts(120))
-        # Pass 2: the receipt attests; the ts(3) ACK is
-        # finally rejected (it predates the attested
-        # delivery), the ts(42) ACK is accepted against the
+        # Pass 2: the receipt attests; the ts(3) ACK waits as a
+        # provisional judgement (predates ts(5) but not
+        # detected_at), the ts(42) ACK is accepted against the
         # delivery it answered, and the incident closes.
         second = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(second["receipts"], 1)
         self.assertEqual(second["acks"], 1)
-        self.assertEqual(second["acks_rejected"], 1)
+        self.assertEqual(second["acks_rejected"], 0)
         self.assertEqual(st.get_incident(iid)["status"], "acked")
-        self.assertEqual(st.list_pending_acks(), [])
-        # Pass 3: nothing is re-judged or double-counted.
+        self.assertEqual(len(st.list_provisional("ack")), 1)
+        # Pass 3: nothing is re-judged or double-counted; the
+        # ts(3) row is still waiting.
         third = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(third, {"acks": 0, "receipts": 0,
-                                 "acks_rejected": 0})
+                                 "acks_rejected": 0,
+                                 "provisional_transitioned": 0,
+                                 "resolved_from_unresolved": 0,
+                                 "unresolved_total": 0})
+        self.assertEqual(len(st.list_provisional("ack")), 1)
         self.assertEqual(st.get_incident(iid)["status"], "acked")
 
     def test_s2r81_pending_receipt_attests_before_completion(self):
@@ -1740,10 +1772,10 @@ class GateSignalTest(unittest.TestCase):
                 {"type": "receipt", "incident_id": iid,
                  "at": ts(5)}) + "\n", encoding="utf-8")
             engine_mod.consume_bridge_outbox(st, outbox)
-            self.assertEqual(len(st.list_pending_receipts()), 1)
+            self.assertEqual(len(st.list_provisional("receipt")), 1)
             # The retry's delivery row lands and the incident
             # closes in the same interval, before the next
-            # consume re-checks the pending receipt.
+            # consume re-checks the provisional receipt.
             sent = []
             eng = engine_mod.Engine(st, sender=sent.append)
             eng.tick(T0)
@@ -1756,7 +1788,7 @@ class GateSignalTest(unittest.TestCase):
             result = engine_mod.consume_bridge_outbox(st, outbox)
             self.assertEqual(result["receipts"], 1, variant)
             self.assertTrue(st.delivery_exists(iid, "receipt"))
-            self.assertEqual(st.list_pending_receipts(), [])
+            self.assertEqual(st.list_provisional("receipt"), [])
 
     def test_rt83_pending_recheck_runs_without_outbox(self):
         # Round-8 RT8-3 (MINOR): a missing outbox file
@@ -1775,10 +1807,10 @@ class GateSignalTest(unittest.TestCase):
             {"type": "receipt", "incident_id": iid,
              "at": ts(5)}) + "\n", encoding="utf-8")
         engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(len(st.list_pending_receipts()), 1)
+        self.assertEqual(len(st.list_provisional("receipt")), 1)
         # The delivery row lands (retry re-send), then the
         # outbox disappears: the missing-file pass still
-        # attests the pending receipt.
+        # attests the provisional receipt.
         sent = []
         eng = engine_mod.Engine(st, sender=sent.append)
         eng.tick(T0)
@@ -1786,7 +1818,7 @@ class GateSignalTest(unittest.TestCase):
         result = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(result["receipts"], 1)
         self.assertTrue(st.delivery_exists(iid, "receipt"))
-        self.assertEqual(st.list_pending_receipts(), [])
+        self.assertEqual(st.list_provisional("receipt"), [])
         # And a still-unattested pending receipt AGES by one
         # on a missing-file pass - it does not freeze.
         result2 = receiver.ingest(st, make_event(run_id=779),
@@ -1796,12 +1828,12 @@ class GateSignalTest(unittest.TestCase):
             {"type": "receipt", "incident_id": iid2,
              "at": ts(5)}) + "\n", encoding="utf-8")
         engine_mod.consume_bridge_outbox(st, outbox)
-        rows = st.list_pending_receipts()
+        rows = st.list_provisional("receipt")
         self.assertEqual(len(rows), 1)
         aged_before = rows[0]["passes"]
         outbox.unlink()
         engine_mod.consume_bridge_outbox(st, outbox)
-        rows = st.list_pending_receipts()
+        rows = st.list_provisional("receipt")
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["passes"], aged_before + 1)
 
@@ -1828,38 +1860,37 @@ class GateSignalTest(unittest.TestCase):
              "sender_id": "momo", "sender_verified": True,
              "msg_ts": ts(42)}) + "\n", encoding="utf-8")
         engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(len(st.list_pending_receipts()), 1)
-        self.assertEqual(len(st.list_pending_acks()), 1)
-        # The retry tick lands the delivery row and sent_at.
+        self.assertEqual(len(st.list_provisional("receipt")), 1)
+        self.assertEqual(len(st.list_provisional("ack")), 1)
+        # The retry tick runs at wall-clock ts(120), after the ACK's msg_ts
+        # (structural round rider RT10-2: no T0 tick remains as a timing
+        # example); the acceptance on the OSError pass is against the attested
+        # receipt (ts(5)) under the receipt-governs bar, not against the
+        # ts(120) stamp.
         sent = []
         eng = engine_mod.Engine(st, sender=sent.append)
-        eng.tick(T0)
+        eng.tick(ts(120))
+        self.assertEqual(st.get_incident(iid)["sent_at"], ts(120))
         # The consume path is a directory: open() raises
         # IsADirectoryError, which still propagates...
         outbox_dir = self.scratch / "bridge-outbox-dir"
         outbox_dir.mkdir()
         with self.assertRaises(OSError):
             engine_mod.consume_bridge_outbox(st, outbox_dir)
-        # ...but both re-checks ran before the re-raise: the
-        # pending receipt attested and the pending ACK was
-        # re-judged and accepted.
+        # ...but the driver ran before the re-raise: the provisional receipt
+        # attested and the provisional ACK was re-judged and accepted.
         self.assertTrue(st.delivery_exists(iid, "receipt"))
         self.assertEqual(st.get_incident(iid)["status"], "acked")
-        self.assertEqual(st.list_pending_receipts(), [])
-        self.assertEqual(st.list_pending_acks(), [])
+        self.assertEqual(st.list_provisional("receipt"), [])
+        self.assertEqual(st.list_provisional("ack"), [])
 
     def test_s2r93_pending_ack_expires_at_exact_bound(self):
-        # Round-9 S2-R9-3 (MINOR): the receipt side's expiry
-        # pin was tightened to the exact boundary in round 8
-        # (test_s2r72_pending_receipt_expires_uncounted), but
-        # no equivalent pin existed for pending ACKs - Seat 2
-        # verified the behaviour by probe only. Mirrored here:
-        # the creating pass is the first counted pass, so the
-        # ACK is still pending after 20 consume passes in
-        # total and is dropped at the 21st, when its pass
-        # count exceeds PENDING_ACK_MAX_PASSES - uncounted at
-        # every step (no ack, no rejection ever lands in a
-        # pass summary), and the incident stays open.
+        # Round-9 S2-R9-3 (MINOR): exact-boundary pin for the transition
+        # (Sol C3: passes >= 21 after the increment), uncounted at every step:
+        # the creating pass is the first counted pass, so the ACK is still
+        # waiting after 20 consume passes in total and transitions to
+        # `unresolved` at the 21st, with no ack or rejection ever landing in a
+        # pass summary, and the incident stays open.
         st = self.make_store()
         result = receiver.ingest(st, make_event(), REQUIRED,
                                  REGISTRATION, now=T0)
@@ -1872,33 +1903,37 @@ class GateSignalTest(unittest.TestCase):
              "msg_ts": ts(42)}) + "\n", encoding="utf-8")
         first = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(first, {"acks": 0, "receipts": 0,
-                                 "acks_rejected": 0})
-        self.assertEqual(len(st.list_pending_acks()), 1)
+                                 "acks_rejected": 0,
+                                 "provisional_transitioned": 0,
+                                 "resolved_from_unresolved": 0,
+                                 "unresolved_total": 0})
+        self.assertEqual(len(st.list_provisional("ack", "waiting")), 1)
         totals = {"acks": 0, "receipts": 0, "acks_rejected": 0}
-        for _ in range(engine_mod.PENDING_ACK_MAX_PASSES - 1):
+        for _ in range(engine_mod.PROVISIONAL_MAX_WAITING_PASSES - 2):
             result = engine_mod.consume_bridge_outbox(
                 st, outbox)
             for key in totals:
                 totals[key] += result[key]
-        # 20 consume passes in total: still pending, uncounted.
+        # 20 consume passes in total: still waiting, uncounted.
         self.assertEqual(totals, {"acks": 0, "receipts": 0,
                                   "acks_rejected": 0})
-        self.assertEqual(len(st.list_pending_acks()), 1)
-        # The 21st pass drops it, still uncounted.
+        self.assertEqual(len(st.list_provisional("ack", "waiting")), 1)
+        # The 21st pass transitions it to unresolved, still uncounted.
         result = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(result, {"acks": 0, "receipts": 0,
-                                  "acks_rejected": 0})
-        self.assertEqual(st.list_pending_acks(), [])
+                                  "acks_rejected": 0,
+                                  "provisional_transitioned": 1,
+                                  "resolved_from_unresolved": 0,
+                                  "unresolved_total": 1})
+        self.assertEqual(st.list_provisional("ack", "waiting"), [])
+        self.assertEqual(len(st.list_provisional("ack", "unresolved")), 1)
         self.assertEqual(st.get_incident(iid)["status"], "open")
         self.assertIsNone(st.get_incident(iid)["owner_ack_at"])
 
     def test_r7m3_replayed_receipt_not_recounted(self):
-        # Round-7 R7-m3 (MINOR): a re-judge rollback sets the
-        # cursor BEFORE the receipt line, so the next pass
-        # replays the receipt. The row-level dedupe kept the
-        # state correct, but the pass summary counted the
-        # replay as a fresh receipt. Only an actual recording
-        # counts now (record_delivery reports it).
+        # Round-7 R7-m3 (MINOR): a replayed receipt is not recounted; only an
+        # actual recording counts (record_delivery reports it). Mechanism now:
+        # durable provisional row + store-level receipt dedupe.
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
         iid = inc["id"]
@@ -1929,9 +1964,9 @@ class GateSignalTest(unittest.TestCase):
             if ack_iid == iid:
                 calls["n"] += 1
                 if calls["n"] == 2:
-                    # The re-judge of the deferred ACK fails
-                    # transiently once: the cursor rolls back
-                    # to the ACK line, before the receipt line.
+                    # The driver's re-judge of the provisional ACK fails
+                    # transiently once: the row stays waiting, unaged for
+                    # that pass.
                     raise sqlite3.OperationalError(
                         "database is locked")
             return real_ack(ack_iid, **kwargs)
@@ -1942,11 +1977,15 @@ class GateSignalTest(unittest.TestCase):
         finally:
             st.record_ack = real_ack
         self.assertEqual(first, {"acks": 0, "receipts": 1,
-                                 "acks_rejected": 0})
+                                 "acks_rejected": 0,
+                                 "provisional_transitioned": 0,
+                                 "resolved_from_unresolved": 0,
+                                 "unresolved_total": 0})
+        st.delete_cursor("bridge_outbox_cursor")
         replay = engine_mod.consume_bridge_outbox(st, outbox)
-        # The receipt line replays but is NOT counted again,
-        # the deferred ACK is accepted, and exactly one receipt
-        # row exists.
+        # The receipt line replays but is NOT counted again (record_delivery
+        # dedupe), the ACK line re-judges at intake and is accepted, and
+        # exactly one receipt row exists.
         self.assertEqual(replay["receipts"], 0)
         self.assertEqual(replay["acks"], 1)
         rows = st.conn.execute(
@@ -1980,7 +2019,10 @@ class GateSignalTest(unittest.TestCase):
             encoding="utf-8")
         result = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(result, {"acks": 1, "receipts": 1,
-                                  "acks_rejected": 0})
+                                  "acks_rejected": 0,
+                                  "provisional_transitioned": 0,
+                                  "resolved_from_unresolved": 0,
+                                  "unresolved_total": 0})
         self.assertEqual(st.get_incident(iid)["status"], "acked")
         # Replay shape: the cursor is lost (the crash window,
         # simulated by deleting it) and the whole file is
@@ -1989,7 +2031,10 @@ class GateSignalTest(unittest.TestCase):
         st.delete_cursor("bridge_outbox_cursor")
         replay = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(replay, {"acks": 0, "receipts": 0,
-                                  "acks_rejected": 0})
+                                  "acks_rejected": 0,
+                                  "provisional_transitioned": 0,
+                                  "resolved_from_unresolved": 0,
+                                  "unresolved_total": 0})
         # A late ACK against a GREEN-closed incident is a real
         # rejection and still counts.
         second = receiver.ingest(st, make_event(run_id=777),
@@ -2139,15 +2184,17 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(result["acks"], 0)
         # Round-9 RT9-2 expectation change (named): this
         # no-receipt rejection used to count as acks_rejected
-        # 1 here; a re-judged ACK whose only missing gate
-        # half is the receipt now PENDS across passes instead
-        # of counting final, so the count is 0 and the ACK
-        # sits in pending_acks (it drops uncounted when the
-        # fresh ACK below closes the incident). The gate
-        # property this test pins - stamped alone is not
-        # enough, a receipt is required - is unchanged.
+        # 1 here; an ACK whose only missing gate half is the
+        # receipt is now held as a provisional judgement instead
+        # of counting final, so the count is 0 (it resolves
+        # uncounted when the fresh ACK below closes the incident
+        # - the driver re-judges it to the late outcome against
+        # the acked incident, which the R7-m2 rule does not
+        # count). The gate property this test pins - stamped
+        # alone is not enough, a receipt is required - is
+        # unchanged.
         self.assertEqual(result["acks_rejected"], 0)
-        self.assertEqual(len(st.list_pending_acks()), 1)
+        self.assertEqual(len(st.list_provisional("ack")), 1)
         self.assertEqual(st.get_incident(iid)["status"], "open")
         # With the receipt on file the same ACK is accepted.
         outbox2 = self.scratch / "bridge-outbox2.jsonl"
@@ -4820,13 +4867,19 @@ class GateSignalTest(unittest.TestCase):
         # always carries acks_rejected (rejected ACKs are no
         # longer counted as applied).
         self.assertEqual(result, {"acks": 1, "receipts": 1,
-                                  "acks_rejected": 0})
+                                  "acks_rejected": 0,
+                                  "provisional_transitioned": 0,
+                                  "resolved_from_unresolved": 0,
+                                  "unresolved_total": 0})
         after = st.get_incident(inc["id"])
         self.assertEqual(after["status"], "acked")
         self.assertTrue(st.delivery_exists(inc["id"], "receipt"))
         again = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(again, {"acks": 0, "receipts": 0,
-                                 "acks_rejected": 0})
+                                 "acks_rejected": 0,
+                                 "provisional_transitioned": 0,
+                                 "resolved_from_unresolved": 0,
+                                 "unresolved_total": 0})
 
     def test_rb3_outbox_poison_and_rotation(self):
         # Round-2 RB3: one malformed bridge-outbox line used to
@@ -4864,13 +4917,19 @@ class GateSignalTest(unittest.TestCase):
         # stranded-final-ACK minor) - the incident is acked by
         # the first consume already.
         self.assertEqual(result, {"acks": 1, "receipts": 1,
-                                  "acks_rejected": 1})
+                                  "acks_rejected": 1,
+                                  "provisional_transitioned": 0,
+                                  "resolved_from_unresolved": 0,
+                                  "unresolved_total": 0})
         self.assertEqual(st.get_incident(inc["id"])["status"], "acked")
         with open(outbox, "a", encoding="utf-8") as handle:
             handle.write("\n")
         result = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(result, {"acks": 0, "receipts": 0,
-                                  "acks_rejected": 0})
+                                  "acks_rejected": 0,
+                                  "provisional_transitioned": 0,
+                                  "resolved_from_unresolved": 0,
+                                  "unresolved_total": 0})
         self.assertEqual(st.get_incident(inc["id"])["status"], "acked")
         # Rotation: a replaced file (new inode) restarts from 0.
         rotated = self.scratch / "bridge-outbox.new"
@@ -4880,7 +4939,10 @@ class GateSignalTest(unittest.TestCase):
         rotated.replace(outbox)
         result = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(result, {"acks": 0, "receipts": 1,
-                                  "acks_rejected": 0})
+                                  "acks_rejected": 0,
+                                  "provisional_transitioned": 0,
+                                  "resolved_from_unresolved": 0,
+                                  "unresolved_total": 0})
 
     def test_m10_outbox_truncate_regrow_same_inode(self):
         # Round-3 M10: copytruncate rotation keeps the inode,
@@ -4898,7 +4960,10 @@ class GateSignalTest(unittest.TestCase):
              "at": ts(10)}) + "\n", encoding="utf-8")
         result = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(result, {"acks": 0, "receipts": 1,
-                                  "acks_rejected": 0})
+                                  "acks_rejected": 0,
+                                  "provisional_transitioned": 0,
+                                  "resolved_from_unresolved": 0,
+                                  "unresolved_total": 0})
         inode_before = outbox.stat().st_ino
         ack = {"type": "ack", "incident_id": inc["id"],
                "text": "ACK " + inc["id"], "chat_id": "momo-main",
@@ -4909,7 +4974,10 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(outbox.stat().st_ino, inode_before)
         result = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(result, {"acks": 1, "receipts": 0,
-                                  "acks_rejected": 0})
+                                  "acks_rejected": 0,
+                                  "provisional_transitioned": 0,
+                                  "resolved_from_unresolved": 0,
+                                  "unresolved_total": 0})
         self.assertEqual(st.get_incident(inc["id"])["status"],
                          "acked")
 
@@ -4947,12 +5015,18 @@ class GateSignalTest(unittest.TestCase):
         finally:
             st.record_ack = real_ack
         self.assertEqual(first, {"acks": 0, "receipts": 1,
-                                 "acks_rejected": 0})
+                                 "acks_rejected": 0,
+                                 "provisional_transitioned": 0,
+                                 "resolved_from_unresolved": 0,
+                                 "unresolved_total": 0})
         self.assertEqual(st.get_incident(inc["id"])["status"],
                          "open")
         second = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(second, {"acks": 1, "receipts": 0,
-                                  "acks_rejected": 0})
+                                  "acks_rejected": 0,
+                                  "provisional_transitioned": 0,
+                                  "resolved_from_unresolved": 0,
+                                  "unresolved_total": 0})
         self.assertEqual(st.get_incident(inc["id"])["status"],
                          "acked")
 
@@ -4976,7 +5050,10 @@ class GateSignalTest(unittest.TestCase):
              "msg_ts": ts(42)}) + "\n", encoding="utf-8")
         result = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(result, {"acks": 1, "receipts": 1,
-                                  "acks_rejected": 0})
+                                  "acks_rejected": 0,
+                                  "provisional_transitioned": 0,
+                                  "resolved_from_unresolved": 0,
+                                  "unresolved_total": 0})
         self.assertEqual(st.get_incident(inc["id"])["status"],
                          "acked")
 
