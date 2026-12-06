@@ -175,6 +175,12 @@ CREATE TABLE IF NOT EXISTS acks (
   result TEXT NOT NULL,
   reason TEXT
 );
+CREATE TABLE IF NOT EXISTS pending_receipts (
+  incident_id TEXT NOT NULL,
+  at TEXT NOT NULL,
+  passes INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (incident_id, at)
+);
 CREATE TABLE IF NOT EXISTS cursor (
   key TEXT PRIMARY KEY,
   value TEXT
@@ -612,6 +618,55 @@ class Store:
             "INSERT INTO deliveries (incident_id, kind, at, detail)"
             " VALUES (?, ?, ?, ?)", (iid, kind, at, detail))
         self.conn.commit()
+
+    def add_pending_receipt(self, iid, at):
+        """Round-7 S2-R7-2 (coordinator ruling 2026-12-06:
+        non-final skip, bounded): hold a well-formed bridge
+        receipt that has no attested delivery row YET as
+        pending. A pending receipt is NOT a delivery row: it
+        satisfies no gate, stamps no sent_at, and is re-checked
+        by the engine on later consume passes
+        (engine._attest_pending_receipts)."""
+        self.conn.execute(
+            "INSERT OR IGNORE INTO pending_receipts"
+            " (incident_id, at, passes) VALUES (?, ?, 0)",
+            (iid, at))
+        self.conn.commit()
+
+    def list_pending_receipts(self):
+        cur = self.conn.execute(
+            "SELECT incident_id, at, passes FROM pending_receipts"
+            " ORDER BY incident_id, at")
+        return cur.fetchall()
+
+    def drop_pending_receipt(self, iid, at):
+        self.conn.execute(
+            "DELETE FROM pending_receipts"
+            " WHERE incident_id = ? AND at = ?", (iid, at))
+        self.conn.commit()
+
+    def clear_pending_receipts(self, iid):
+        """Drop every pending receipt for an incident: once one
+        receipt is on file, the rest are moot (the ACK gate is
+        existence-based)."""
+        self.conn.execute(
+            "DELETE FROM pending_receipts WHERE incident_id = ?",
+            (iid,))
+        self.conn.commit()
+
+    def age_pending_receipt(self, iid, at):
+        """Count one more consume pass against a pending
+        receipt and return its new pass count (the engine
+        expires it past its bound, uncounted)."""
+        self.conn.execute(
+            "UPDATE pending_receipts SET passes = passes + 1"
+            " WHERE incident_id = ? AND at = ?", (iid, at))
+        self.conn.commit()
+        cur = self.conn.execute(
+            "SELECT passes FROM pending_receipts"
+            " WHERE incident_id = ? AND at = ?", (iid, at))
+        row = cur.fetchone()
+        return row["passes"] if row is not None else 0
 
     def record_ack(self, iid, *, text, chat_id, sender_id, sender_verified,
                    msg_ts, replied_to_id=None):

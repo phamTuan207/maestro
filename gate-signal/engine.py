@@ -89,6 +89,14 @@ BACKUP_EVERY = 300
 # (ACKs are first-wins, receipts idempotent).
 TAIL_WINDOW = 256
 
+# Round-7 S2-R7-2 (coordinator ruling 2026-12-06): a bridge
+# receipt with no attested delivery row yet is held PENDING and
+# re-checked on later consume passes instead of being
+# discarded; it expires uncounted when the incident's ladder
+# completes or after this many consume passes without its
+# delivery row. It arms nothing while pending.
+PENDING_RECEIPT_MAX_PASSES = 20
+
 
 def _url_line(inc):
     """Fix N13 (round 2): never emit a blank URL line; fall back to
@@ -262,15 +270,23 @@ def _apply_outbox_entry_detailed(store, entry, registration=None):
         # receipt whose timestamp cannot be parsed is evidence
         # of nothing and is now SKIPPED, never stored. A
         # receipt also counts only when it corresponds to a
-        # real delivery: with no attested delivery row for the
-        # incident (Store.has_attested_delivery) it is skipped
-        # and distinctly logged, so a stray or pre-delivery
-        # receipt can never arm the ACK gate for a send it did
-        # not attest. A parseable stamp before the incident's
-        # detected_at cannot attest its delivery either. A
-        # future stamp is still clamped to the intake time (a
-        # receipt cannot prove a delivery that has not
-        # happened yet).
+        # real delivery (Store.has_attested_delivery), so a
+        # stray or pre-delivery receipt can never arm the ACK
+        # gate for a send it did not attest. A parseable stamp
+        # before the incident's detected_at cannot attest its
+        # delivery either. A future stamp is still clamped to
+        # the intake time (a receipt cannot prove a delivery
+        # that has not happened yet).
+        # Round-7 S2-R7-2 (coordinator ruling 2026-12-06): the
+        # no-delivery-row skip is NON-FINAL now - in the
+        # accepted send-then-crash window (fix M-G: sender
+        # first, record after) the bridge's legitimate receipt
+        # legitimately precedes its delivery row, and round 6's
+        # final skip left the ACK gate dependent on the bridge
+        # re-receipting the duplicate send. The receipt is held
+        # PENDING and re-checked on later consume passes (see
+        # _attest_pending_receipts); it arms nothing while
+        # pending and expires uncounted, bounded.
         at = entry.get("at")
         normalized = store_mod.normalize_ts(at) \
             if isinstance(at, str) else None
@@ -285,12 +301,13 @@ def _apply_outbox_entry_detailed(store, entry, registration=None):
             log.warning("bridge outbox: receipt for unknown"
                         " incident %s, skipping", iid)
             return None, None
-        if not store.has_attested_delivery(iid):
-            log.warning("bridge outbox: receipt for %s has no"
-                        " delivery to attest (no delivery row on"
-                        " file); skipping it", iid)
-            return None, None
-        if inc["detected_at"] and normalized < inc["detected_at"]:
+        if inc["detected_at"] and store_mod._ts_before(
+                normalized, inc["detected_at"]):
+            # Round-7 R7-m4: the pre-detection check used to
+            # compare raw strings; both sides are compared as
+            # parsed times now (a fractional or offset form of
+            # the receipt stamp could sort before a canonical
+            # detected_at although it is not earlier).
             log.warning("bridge outbox: receipt for %s is"
                         " stamped %s, before the incident was"
                         " detected (%s); skipping it",
@@ -301,7 +318,15 @@ def _apply_outbox_entry_detailed(store, entry, registration=None):
                         " stamped in the future (%s); clamping"
                         " to the intake time", iid, normalized)
             normalized = store_mod.now_ts()
+        if not store.has_attested_delivery(iid):
+            store.add_pending_receipt(iid, normalized)
+            log.warning("bridge outbox: receipt for %s has no"
+                        " delivery to attest yet (no delivery"
+                        " row on file); holding it pending",
+                        iid)
+            return None, None
         store.record_delivery(iid, "receipt", normalized)
+        store.clear_pending_receipts(iid)
         return "receipt", None
     log.warning("bridge outbox: unknown entry type %r, skipping", kind)
     return None, None
@@ -374,6 +399,50 @@ def _outbox_offset(store, raw, inode):
     return 0
 
 
+def _attest_pending_receipts(store, result):
+    """Round-7 S2-R7-2: re-check receipts held pending for
+    their delivery row (coordinator ruling 2026-12-06:
+    non-final skip, bounded).
+
+    A pending receipt attests - becomes a real receipt row,
+    counted once in this pass's summary - as soon as an
+    attested delivery row for its incident exists. It expires
+    UNCOUNTED when the incident's ladder completes (no longer
+    open, green, or superseded), when the incident is gone, or
+    after PENDING_RECEIPT_MAX_PASSES consume passes without
+    its delivery row. While pending it arms nothing: the ACK
+    gate and the resend-skip read delivery rows only, and no
+    sent_at is stamped from a pending receipt."""
+    attested = set()
+    for row in store.list_pending_receipts():
+        iid, at = row["incident_id"], row["at"]
+        if iid in attested:
+            continue  # one receipt on file moots the rest
+        inc = store.get_incident(iid)
+        if inc is None or inc["status"] != "open" \
+                or inc["green_at"] or inc["superseded_by"]:
+            store.drop_pending_receipt(iid, at)
+            log.info("bridge outbox: pending receipt for %s"
+                     " expired uncounted (incident %s)",
+                     iid, "gone" if inc is None else "closed")
+            continue
+        if store.has_attested_delivery(iid):
+            store.record_delivery(iid, "receipt", at)
+            store.clear_pending_receipts(iid)
+            attested.add(iid)
+            result["receipts"] += 1
+            log.info("bridge outbox: pending receipt for %s"
+                     " attested by its delivery row", iid)
+            continue
+        if store.age_pending_receipt(iid, at) \
+                > PENDING_RECEIPT_MAX_PASSES:
+            store.drop_pending_receipt(iid, at)
+            log.warning("bridge outbox: pending receipt for %s"
+                        " expired uncounted after %d passes"
+                        " without a delivery row",
+                        iid, PENDING_RECEIPT_MAX_PASSES)
+
+
 def consume_bridge_outbox(store, path, registration=None):
     """Bridge intake (fix M7): read new lines of the bridge outbox
     JSONL and apply them - ACK entries go through the five-condition
@@ -419,6 +488,13 @@ def consume_bridge_outbox(store, path, registration=None):
     ACK line (counted in no pass, never re-read), and ran the
     re-judge after a transient tail failure, rejecting the ACK
     before its tail receipt had landed.
+
+    Round-7 S2-R7-2: receipts with no attested delivery row
+    yet are held pending (Store.add_pending_receipt) and
+    re-checked at the end of every pass, BEFORE the deferred
+    re-judge, so a receipt attested by a delivery row that
+    landed since the last pass can satisfy a deferred ACK in
+    the same pass.
     """
     result = {"acks": 0, "receipts": 0, "acks_rejected": 0}
     path = Path(path)
@@ -559,6 +635,10 @@ def consume_bridge_outbox(store, path, registration=None):
                 # re-judge (the tail itself stays unconsumed:
                 # new_offset was not advanced past it).
                 tail_stopped = True
+    # Round-7 S2-R7-2: re-check pending receipts before the
+    # deferred re-judge, on every pass (even a stopped one -
+    # attestation is store-side and cursor-independent).
+    _attest_pending_receipts(store, result)
     if deferred_acks and (stopped or tail_stopped):
         # Round-7 S2-R7-1: the pass did not complete - a later
         # entry stopped it, or the tail entry failed

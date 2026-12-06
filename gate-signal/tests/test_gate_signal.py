@@ -1314,6 +1314,134 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(st.get_incident(iid)["status"], "acked")
         self.assertTrue(st.delivery_exists(iid, "receipt"))
 
+    def test_s2r72_pending_receipt_attests_after_crash_window(self):
+        # Round-7 S2-R7-2 (MAJOR; coordinator ruling 2026-12-06:
+        # non-final skip, bounded): the accepted send-then-crash
+        # window (fix M-G) - the sender succeeded, the process
+        # died before record_delivery, and the bridge's receipt
+        # reaches intake with NO delivery row behind it. Round
+        # 6 skipped that receipt for good: the retry re-sent and
+        # stamped sent_at, but the ACK was rejected "no bridge
+        # receipt on file" unless the bridge issued a second
+        # receipt for the duplicate send. The receipt now waits
+        # PENDING and attests once the retry's delivery row
+        # exists - no second receipt needed.
+        st = self.make_store()
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 REGISTRATION, now=T0)
+        iid = result["incident"]["id"]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": iid,
+             "at": ts(5)}) + "\n", encoding="utf-8")
+        first = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(first["receipts"], 0)
+        self.assertFalse(st.delivery_exists(iid, "receipt"))
+        self.assertEqual(len(st.list_pending_receipts()), 1)
+        # While pending it proves nothing: no receipt row, no
+        # sent_at stamp, and the ACK is judged and rejected.
+        accepted, _reason = st.record_ack(
+            iid, text="ACK " + iid, chat_id="momo-main",
+            sender_id="momo", sender_verified=True, msg_ts=ts(42))
+        self.assertFalse(accepted)
+        self.assertIsNone(st.get_incident(iid)["sent_at"])
+        # The retry tick re-sends (the accepted duplicate) and
+        # records the delivery row; the next consume attests
+        # the pending receipt, and the ACK goes through.
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        self.assertEqual([a["kind"] for a in eng.tick(T0)],
+                         ["send"])
+        second = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(second["receipts"], 1)
+        self.assertTrue(st.delivery_exists(iid, "receipt"))
+        self.assertEqual(st.list_pending_receipts(), [])
+        accepted, reason = st.record_ack(
+            iid, text="ACK " + iid, chat_id="momo-main",
+            sender_id="momo", sender_verified=True, msg_ts=ts(42))
+        self.assertTrue(accepted, reason)
+
+    def test_s2r72_pending_receipt_arms_nothing(self):
+        # Round-7 S2-R7-2: a pending receipt is not proof even
+        # once sent_at is stamped by a later real send - until
+        # a consume pass attests it against the delivery row,
+        # record_ack still rejects with "no bridge receipt on
+        # file" (N2's gate stays intact).
+        st = self.make_store()
+        result = receiver.ingest(
+            st, make_event(), REQUIRED,
+            registration_mod.NullRegistrationSource(), now=T0)
+        iid = result["incident"]["id"]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": iid,
+             "at": ts(5)}) + "\n", encoding="utf-8")
+        engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(len(st.list_pending_receipts()), 1)
+        # Registration heals and the send delivers for real:
+        # sent_at is stamped, a delivery row exists - but the
+        # receipt is still only pending.
+        st.update_incident(iid, author="momo",
+                           target_chat="momo-main")
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        eng.tick(T0)
+        self.assertIsNotNone(st.get_incident(iid)["sent_at"])
+        self.assertFalse(st.delivery_exists(iid, "receipt"))
+        accepted, reason = st.record_ack(
+            iid, text="ACK " + iid, chat_id="momo-main",
+            sender_id="momo", sender_verified=True, msg_ts=ts(42))
+        self.assertFalse(accepted)
+        self.assertEqual(reason, "no bridge receipt on file")
+        # The next consume attests the pending receipt; the
+        # same ACK is then accepted.
+        engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertTrue(st.delivery_exists(iid, "receipt"))
+        accepted, reason = st.record_ack(
+            iid, text="ACK " + iid, chat_id="momo-main",
+            sender_id="momo", sender_verified=True, msg_ts=ts(42))
+        self.assertTrue(accepted, reason)
+
+    def test_s2r72_pending_receipt_expires_uncounted(self):
+        # Round-7 S2-R7-2: the pending hold is BOUNDED. A
+        # receipt whose delivery row never appears expires
+        # uncounted - after PENDING_RECEIPT_MAX_PASSES consume
+        # passes, or at the next re-check once the incident's
+        # ladder completes - and never becomes a delivery row.
+        st = self.make_store()
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 REGISTRATION, now=T0)
+        iid = result["incident"]["id"]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": iid,
+             "at": ts(5)}) + "\n", encoding="utf-8")
+        engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(len(st.list_pending_receipts()), 1)
+        total = 0
+        for _ in range(engine_mod.PENDING_RECEIPT_MAX_PASSES + 2):
+            total += engine_mod.consume_bridge_outbox(
+                st, outbox)["receipts"]
+        self.assertEqual(total, 0)
+        self.assertEqual(st.list_pending_receipts(), [])
+        self.assertFalse(st.delivery_exists(iid, "receipt"))
+        # Ladder completion expires a pending receipt at the
+        # next re-check, long before the pass bound.
+        result2 = receiver.ingest(st, make_event(run_id=778),
+                                   REQUIRED, REGISTRATION, now=T0)
+        iid2 = result2["incident"]["id"]
+        outbox2 = self.scratch / "bridge-outbox2.jsonl"
+        outbox2.write_text(json.dumps(
+            {"type": "receipt", "incident_id": iid2,
+             "at": ts(5)}) + "\n", encoding="utf-8")
+        engine_mod.consume_bridge_outbox(st, outbox2)
+        self.assertEqual(len(st.list_pending_receipts()), 1)
+        st.update_incident(iid2, green_at=ts(60),
+                           status="self_resolved")
+        engine_mod.consume_bridge_outbox(st, outbox2)
+        self.assertEqual(st.list_pending_receipts(), [])
+        self.assertFalse(st.delivery_exists(iid2, "receipt"))
+
     def test_n4_slug_collision_keeps_both_reds(self):
         # Round-6 N4 (MAJOR): two distinct check names that
         # slugify identically ("Arch Guard!" and "arch-guard")
