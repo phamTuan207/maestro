@@ -2137,7 +2137,17 @@ class GateSignalTest(unittest.TestCase):
         result = engine_mod.consume_bridge_outbox(
             st, outbox, registration=healed)
         self.assertEqual(result["acks"], 0)
-        self.assertEqual(result["acks_rejected"], 1)
+        # Round-9 RT9-2 expectation change (named): this
+        # no-receipt rejection used to count as acks_rejected
+        # 1 here; a re-judged ACK whose only missing gate
+        # half is the receipt now PENDS across passes instead
+        # of counting final, so the count is 0 and the ACK
+        # sits in pending_acks (it drops uncounted when the
+        # fresh ACK below closes the incident). The gate
+        # property this test pins - stamped alone is not
+        # enough, a receipt is required - is unchanged.
+        self.assertEqual(result["acks_rejected"], 0)
+        self.assertEqual(len(st.list_pending_acks()), 1)
         self.assertEqual(st.get_incident(iid)["status"], "open")
         # With the receipt on file the same ACK is accepted.
         outbox2 = self.scratch / "bridge-outbox2.jsonl"
