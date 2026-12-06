@@ -1135,11 +1135,17 @@ class GateSignalTest(unittest.TestCase):
             {"type": "receipt", "incident_id": inc["id"],
              "at": "2999-01-01T00:00:00Z"}) + "\n", encoding="utf-8")
         result = engine_mod.consume_bridge_outbox(st, outbox2)
-        # Structural round: the pre-delivery receipt was held provisionally and
-        # is NOT cleared when the ts(10) receipt records; it attests on its own
-        # in the same pass's driver (an earlier receipt can lower the
-        # receipt-governs bar), so two receipt rows are recorded in that pass.
-        self.assertEqual(result["receipts"], 2)
+        # Structural round: exactly one receipt is recorded in this pass.
+        # The garbage-stamped receipt above was skipped at intake and
+        # never stored (round-6 N2): "not-a-timestamp" can never become
+        # parseable, so under C1 the rejection is provably invariant and
+        # final - it is never held provisionally and can never attest.
+        # The sibling-attestation shape (a held receipt attesting in the
+        # driver alongside a recording one) is the scenario of test_n2,
+        # not this one; the earlier expectation of 2 was a transplant
+        # error from that scenario, corrected per the ruling by mei
+        # on 2026-12-07.
+        self.assertEqual(result["receipts"], 1)
         stamps = [r["at"] for r in st.conn.execute(
             "SELECT at FROM deliveries WHERE kind = 'receipt'")]
         self.assertTrue(
