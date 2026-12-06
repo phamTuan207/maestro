@@ -437,27 +437,36 @@ def _attest_pending_receipts(store, result):
     after PENDING_RECEIPT_MAX_PASSES consume passes without
     its delivery row. While pending it arms nothing: the ACK
     gate and the resend-skip read delivery rows only, and no
-    sent_at is stamped from a pending receipt."""
+    sent_at is stamped from a pending receipt.
+
+    Round-8 S2-R8-1: attestation is checked BEFORE the
+    ladder-completion expiry. Round 7 checked completion
+    first, so a receipt whose delivery row EXISTED at the
+    re-check was dropped uncounted when the incident had gone
+    green or been superseded in the same interval - expiry is
+    for receipts whose row never comes, not for ones whose
+    row is already there."""
     attested = set()
     for row in store.list_pending_receipts():
         iid, at = row["incident_id"], row["at"]
         if iid in attested:
             continue  # one receipt on file moots the rest
         inc = store.get_incident(iid)
-        if inc is None or inc["status"] != "open" \
-                or inc["green_at"] or inc["superseded_by"]:
-            store.drop_pending_receipt(iid, at)
-            log.info("bridge outbox: pending receipt for %s"
-                     " expired uncounted (incident %s)",
-                     iid, "gone" if inc is None else "closed")
-            continue
-        if store.has_attested_delivery(iid):
+        if inc is not None \
+                and store.has_attested_delivery(iid):
             if store.record_delivery(iid, "receipt", at):
                 result["receipts"] += 1
             store.clear_pending_receipts(iid)
             attested.add(iid)
             log.info("bridge outbox: pending receipt for %s"
                      " attested by its delivery row", iid)
+            continue
+        if inc is None or inc["status"] != "open" \
+                or inc["green_at"] or inc["superseded_by"]:
+            store.drop_pending_receipt(iid, at)
+            log.info("bridge outbox: pending receipt for %s"
+                     " expired uncounted (incident %s)",
+                     iid, "gone" if inc is None else "closed")
             continue
         if store.age_pending_receipt(iid, at) \
                 > PENDING_RECEIPT_MAX_PASSES:

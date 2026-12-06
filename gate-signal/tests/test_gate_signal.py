@@ -1578,6 +1578,44 @@ class GateSignalTest(unittest.TestCase):
                                  "acks_rejected": 0})
         self.assertEqual(st.get_incident(iid)["status"], "acked")
 
+    def test_s2r81_pending_receipt_attests_before_completion(self):
+        # Round-8 S2-R8-1 (MINOR): _attest_pending_receipts
+        # checked ladder completion BEFORE attestation, so a
+        # pending receipt whose delivery row EXISTED at the
+        # re-check was dropped uncounted when the incident had
+        # gone green or been superseded in the same interval.
+        # Expiry is for receipts whose row never comes; a
+        # receipt whose row is already there attests. Both
+        # variants are pinned here.
+        for variant in ("green", "superseded"):
+            st = self.make_store(name="relay-%s.db" % variant)
+            result = receiver.ingest(st, make_event(), REQUIRED,
+                                     REGISTRATION, now=T0)
+            iid = result["incident"]["id"]
+            outbox = self.scratch / (
+                "bridge-outbox-%s.jsonl" % variant)
+            outbox.write_text(json.dumps(
+                {"type": "receipt", "incident_id": iid,
+                 "at": ts(5)}) + "\n", encoding="utf-8")
+            engine_mod.consume_bridge_outbox(st, outbox)
+            self.assertEqual(len(st.list_pending_receipts()), 1)
+            # The retry's delivery row lands and the incident
+            # closes in the same interval, before the next
+            # consume re-checks the pending receipt.
+            sent = []
+            eng = engine_mod.Engine(st, sender=sent.append)
+            eng.tick(T0)
+            self.assertTrue(st.has_attested_delivery(iid))
+            if variant == "green":
+                st.update_incident(iid, green_at=ts(60),
+                                   status="self_resolved")
+            else:
+                st.update_incident(iid, superseded_by="gs-x")
+            result = engine_mod.consume_bridge_outbox(st, outbox)
+            self.assertEqual(result["receipts"], 1, variant)
+            self.assertTrue(st.delivery_exists(iid, "receipt"))
+            self.assertEqual(st.list_pending_receipts(), [])
+
     def test_r7m3_replayed_receipt_not_recounted(self):
         # Round-7 R7-m3 (MINOR): a re-judge rollback sets the
         # cursor BEFORE the receipt line, so the next pass
