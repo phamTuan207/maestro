@@ -105,8 +105,14 @@ def incident_id(repo_id, pr, sha, source, check_name, provider_id, run_id, attem
     # round-5 README residual claimed. The hash keeps distinct
     # names distinct, matching the UNIQUE constraint, which
     # always keyed on the raw name.
+    # Round-7 R7-m8: the segment is widened from 8 to 12 hex
+    # chars (48 bits) - at 32 bits a true collision needed
+    # only ~2^16 same-slug names; the wider margin is nearly
+    # free. Ids are opaque exact keys everywhere (minted here,
+    # echoed by the bridge, matched verbatim), so the format
+    # change is contained to this one mint site.
     name_hash = hashlib.sha256(
-        check_name.encode("utf-8")).hexdigest()[:8]
+        check_name.encode("utf-8")).hexdigest()[:12]
     return "gs-%s-%s-%s-%s-%s-%s-%s-%s-%s" % (
         repo_id, pr, sha, source, check_slug(check_name),
         name_hash, provider_id, run_id, attempt)
@@ -219,8 +225,12 @@ def acquire_driver_lock(db_path):
     The lock now ALSO flocks the database file itself, which
     is keyed by device/inode: every alias of the same file
     contends on the same lock. The sidecar flock is kept
-    first (it also preserves the refusal-before-any-DB-file
-    behavior: a locked-out driver creates nothing)."""
+    first (it preserves refusal before the DB file itself is
+    opened). Round-7 R7-m7 wording note: the sidecar open
+    CREATES the (empty) <db>.lock file for the path it is
+    given - including an alias path whose acquire then
+    refuses on contention - so "creates nothing" holds only
+    for the database file, not the inert sidecar."""
     lock_handle = open(db_path + ".lock", "a+")
     try:
         fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

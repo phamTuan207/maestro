@@ -135,6 +135,19 @@ receiver never ticks.
   between a successful send and its record can re-send once) in
   exchange for never losing a wake silently and never asserting a
   `sent_at` for a message that was not sent.
+- Bridge receipts (round-6 N2, round-7 S2-R7-2): a receipt
+  counts only against a real delivery row. One with no
+  attested delivery row yet is held PENDING (coordinator
+  ruling 2026-12-06: non-final skip, bounded) and re-checked
+  on every consume pass: it attests as soon as its delivery
+  row exists, and expires uncounted when the incident's
+  ladder completes or after 20 consume passes
+  (`PENDING_RECEIPT_MAX_PASSES`). While pending it is not
+  proof - it satisfies no ACK gate and stamps no `sent_at`.
+  The send-then-crash window (fix M-G) is why the hold
+  exists: the bridge's legitimate receipt can precede the
+  delivery row the crashed process never wrote, and the
+  retry's re-send writes that row.
 - A status green closes only its own provider's incidents
   (fix RB4); the bridge outbox is consumed entry-by-entry under a
   byte cursor, so one malformed line can no longer brick the
@@ -144,7 +157,7 @@ receiver never ticks.
   deleted at cycle end. Pruning `outbox.jsonl` is the bridge's
   job, not the receiver's.
 
-## Accepted residuals (documented round 5, corrected round 6)
+## Accepted residuals (documented round 5, corrected round 6, round-7 notes added)
 
 One finding from the review rounds is carried as a documented
 residual, not a code fix:
@@ -174,7 +187,25 @@ requiredness, and two distinct names slugifying identically
 so the second check's red was deduped away and never
 recorded. The incident id now carries a short hash of the
 raw check name next to the slug, so distinct names stay
-distinct, matching the store's UNIQUE constraint.
+distinct, matching the store's UNIQUE constraint. (Round 7,
+R7-m8: the hash segment is widened from 8 to 12 hex chars.)
+
+Two further acceptances, recorded explicitly in round 7:
+
+- The N6 asymmetry (round-6 fix, R7-m8): a non-list
+  `statuses` payload degrades that leg only and the PR's SHA
+  cursor still advances (`ok=True`), while a non-list
+  check-runs page is a failed fetch (`ok=False`). For a
+  closed PR whose only red lived in the statuses leg, the
+  degraded cycle loses it - the same per-leg loss class
+  accepted for round-5 M-I's per-item loss. Accepted as the
+  stated N6 spec.
+- Anchor-invisible legacy rows (R7-m5): a row whose legacy
+  due the round-5 repair already overwrote no longer matches
+  the round-6 N5 legacy anchor, so the anchor rule cannot
+  see it. Inherent to any anchor rule; bounded and harmless -
+  the overwritten due is a valid future due and nothing is
+  stranded.
 
 ## Tests
 
