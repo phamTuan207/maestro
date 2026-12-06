@@ -203,12 +203,16 @@ class Store:
         # "database is locked" and crash the opener. Rollback
         # between attempts so a half-applied migration does not
         # poison the retry.
+        # Round-5 minor: the retry gets its OWN 5s deadline -
+        # it used to share the journal-mode loop's, so a slow
+        # journal switch ate the schema loop's whole budget.
+        deadline = time.monotonic() + 5
         while True:
             try:
                 self.conn.executescript(SCHEMA)
                 self.conn.commit()
                 self._migrate_attempt_unique()
-                self._repair_legacy_timestamps()
+                self._repair_legacy_timestamps_if_needed()
                 break
             except sqlite3.OperationalError:
                 if time.monotonic() >= deadline:
@@ -216,31 +220,108 @@ class Store:
                 self.conn.rollback()
                 time.sleep(0.05)
 
+    # Canonical stored timestamp shape (fmt_ts output); the
+    # legacy-repair probe below keys on it.
+    _CANONICAL_TS_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]" \
+        "T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z"
+
+    def _repair_legacy_timestamps_if_needed(self):
+        """Round-5 minor: the full legacy repair used to run on
+        EVERY Store open - including the receiver's per-request
+        open and every poller tick - rescanning and renormalizing
+        every row each time. Cheap probes now run the repair
+        only when something it would change is actually
+        present: (a) a non-canonical timestamp in a repaired
+        field; (b) an open row whose parseable due still sits
+        on a legacy anchor (red_at for the ladder stages,
+        red_at/detected_at for remind, a past due for backup);
+        (c) an inconsistent (no author, chat set) pair."""
+        fields = ("detected_at", "red_at", "sent_at", "owner_ack_at",
+                  "takeover_at", "green_at", "next_action_due")
+        where = " OR ".join(
+            "%s IS NOT NULL AND %s NOT GLOB '%s'"
+            % (field, field, self._CANONICAL_TS_GLOB)
+            for field in fields)
+        row = self.conn.execute(
+            "SELECT 1 FROM incidents WHERE %s LIMIT 1"
+            % where).fetchone()
+        if row is not None:
+            self._repair_legacy_timestamps()
+            return
+        row = self.conn.execute(
+            "SELECT 1 FROM incidents WHERE author IS NULL"
+            " AND target_chat IS NOT NULL LIMIT 1").fetchone()
+        if row is not None:
+            self._repair_legacy_timestamps()
+            return
+        rows = self.conn.execute(
+            "SELECT stage, red_at, detected_at, owner_ack_at,"
+            " next_action_due FROM incidents"
+            " WHERE status = 'open'"
+            " AND next_action_due IS NOT NULL").fetchall()
+        for row in rows:
+            due = _parse_iso(row["next_action_due"])
+            if due is None:
+                continue  # probe (a) territory, already cleared
+            stage = row["stage"]
+            if stage in ("send", "resend", "escalate", "takeover") \
+                    and row["red_at"] != row["detected_at"]:
+                offset = self._STAGE_DUE_OFFSETS[stage]
+                anchor = _parse_iso(row["red_at"])
+                if anchor is not None and due == anchor \
+                        + timedelta(seconds=offset):
+                    self._repair_legacy_timestamps()
+                    return
+            elif stage == "remind" and row["owner_ack_at"]:
+                for base in (row["red_at"], row["detected_at"]):
+                    anchor = _parse_iso(base)
+                    if anchor is not None and due == anchor \
+                            + timedelta(seconds=600):
+                        self._repair_legacy_timestamps()
+                        return
+            elif stage == "backup" and due < parse_ts(now_ts()):
+                self._repair_legacy_timestamps()
+                return
+
     def _migrate_attempt_unique(self):
         """Fix B10 migration: rebuild `incidents` when its UNIQUE
-        dedupe index still lacks `attempt` (pre-fix databases)."""
-        indexes = self.conn.execute(
-            "PRAGMA index_list('incidents')").fetchall()
-        for index in indexes:
-            if not index["unique"]:
-                continue
-            cols = [row["name"] for row in self.conn.execute(
-                "PRAGMA index_info('%s')" % index["name"]).fetchall()]
-            if cols == _OLD_DEDUPE_COLS:
-                break
-        else:
-            return
-        cols = [row["name"] for row in self.conn.execute(
-            "PRAGMA table_info('incidents')").fetchall()]
-        collist = ", ".join(cols)
+        dedupe index still lacks `attempt` (pre-fix databases).
+
+        Round-5 minor: the index check itself now runs inside
+        the BEGIN IMMEDIATE transaction - it used to sit outside
+        it, so two concurrent first-opens could both pass the
+        check and then race the rebuild."""
         self.conn.execute("BEGIN IMMEDIATE")
-        self.conn.execute("ALTER TABLE incidents RENAME TO incidents_old")
-        self.conn.execute(INCIDENTS_SQL)
-        self.conn.execute(
-            "INSERT INTO incidents (%s) SELECT %s FROM incidents_old"
-            % (collist, collist))
-        self.conn.execute("DROP TABLE incidents_old")
-        self.conn.commit()
+        try:
+            indexes = self.conn.execute(
+                "PRAGMA index_list('incidents')").fetchall()
+            rebuild = False
+            for index in indexes:
+                if not index["unique"]:
+                    continue
+                cols = [row["name"] for row in self.conn.execute(
+                    "PRAGMA index_info('%s')"
+                    % index["name"]).fetchall()]
+                if cols == _OLD_DEDUPE_COLS:
+                    rebuild = True
+                    break
+            if not rebuild:
+                self.conn.rollback()
+                return
+            cols = [row["name"] for row in self.conn.execute(
+                "PRAGMA table_info('incidents')").fetchall()]
+            collist = ", ".join(cols)
+            self.conn.execute(
+                "ALTER TABLE incidents RENAME TO incidents_old")
+            self.conn.execute(INCIDENTS_SQL)
+            self.conn.execute(
+                "INSERT INTO incidents (%s) SELECT %s FROM"
+                " incidents_old" % (collist, collist))
+            self.conn.execute("DROP TABLE incidents_old")
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def close(self):
         self.conn.close()
@@ -387,7 +468,14 @@ class Store:
                 and new["provider_id"] != old["provider_id"] \
                 and new.get("app_id") is not None \
                 and new.get("app_id") == old["app_id"]:
-            return (new.get("red_at") or "") > (old["red_at"] or "")
+            if (new.get("red_at") or "") != (old["red_at"] or ""):
+                return (new.get("red_at") or "") > (old["red_at"] or "")
+            # Round-5 minor: an exact red_at tie used to make
+            # supersede depend on arrival order - the same two
+            # events replayed in the other order kept the other
+            # row. The provider id breaks the tie
+            # deterministically, so both orders agree.
+            return str(new["provider_id"]) > str(old["provider_id"])
         return False
 
     def update_incident(self, iid, **fields):
@@ -403,6 +491,18 @@ class Store:
         self.conn.commit()
 
     def record_delivery(self, iid, kind, at, detail=None):
+        if kind == "receipt":
+            # Round-5 minor: receipt rows were never deduped -
+            # the outbox replay paths (rotation, legacy cursor)
+            # re-applied the same receipt and the deliveries
+            # table grew a copy each time. An identical receipt
+            # (same incident, time and detail) is recorded once.
+            cur = self.conn.execute(
+                "SELECT 1 FROM deliveries WHERE incident_id = ?"
+                " AND kind = 'receipt' AND at IS ? AND detail IS ?"
+                " LIMIT 1", (iid, at, detail))
+            if cur.fetchone() is not None:
+                return
         self.conn.execute(
             "INSERT INTO deliveries (incident_id, kind, at, detail)"
             " VALUES (?, ?, ?, ?)", (iid, kind, at, detail))
@@ -444,36 +544,69 @@ class Store:
             self.conn.commit()
             return result == "accepted", reason
 
+        def same_id(a, b):
+            # Round-5 minor: the chat/sender comparisons used to
+            # be strict ==, so a numeric id from one lane never
+            # matched the stored string form (or the reverse).
+            # When both sides are set, compare string forms too.
+            if a is None or b is None:
+                return a == b
+            return a == b or str(a) == str(b)
+
         if inc is None:
             return done("invalid", "unknown incident")
         if not isinstance(text, str) or text.strip() != "ACK " + iid:
             return done("invalid", "text mismatch")
-        if chat_id != inc["target_chat"]:
+        if not same_id(chat_id, inc["target_chat"]):
             return done("invalid", "wrong chat")
         if not sender_verified or inc["author"] is None \
-                or sender_id != inc["author"]:
+                or not same_id(sender_id, inc["author"]):
             return done("invalid", "sender is not the verified author")
         # Fix (minor): timestamps compare as datetimes, never as
         # strings; fractional/offset forms are normalized first, and
         # a bad msg_ts is logged like every other attempt.
+        # Round-5 (coordinator ACK gate call 2026-12-06 + fix
+        # M-K): an ACK in the SAME second as sent_at is accepted
+        # (the old strict > rejected genuine same-second ACKs),
+        # and a stored sent_at that does not parse is treated as
+        # unset instead of raising out of record_ack (fix B3: a
+        # malformed receipt timestamp used to poison sent_at and
+        # wedge every later ACK behind a ValueError).
         msg_ts = normalize_ts(msg_ts)
-        if inc["sent_at"] is None or msg_ts is None \
-                or parse_ts(msg_ts) <= parse_ts(inc["sent_at"]):
+        sent_dt = _parse_iso(inc["sent_at"]) if inc["sent_at"] \
+            else None
+        if sent_dt is None or msg_ts is None \
+                or parse_ts(msg_ts) < sent_dt:
             return done("invalid", "ack not after sent_at")
+        # Coordinator ACK gate call (2026-12-06): the any-stage
+        # sent_at stamp stands, but the gate must not weaken -
+        # an ACK also requires a bridge receipt on file for the
+        # incident; the receipt is the proof of actual delivery.
+        if not self.delivery_exists(iid, "receipt"):
+            return done("invalid", "no bridge receipt on file")
         if inc["status"] != "open" or inc["green_at"] or inc["superseded_by"]:
             return done("late", "incident no longer open")
         remind_due = fmt_ts(parse_ts(msg_ts) + timedelta(seconds=600))
         # Fix (minor): first matching reply wins — the status flip is
         # conditional, so a concurrent duplicate ACK loses the race.
-        cur = self.conn.execute(
-            "UPDATE incidents SET owner_ack_at = ?, status = 'acked',"
-            " stage = 'remind', next_action_due = ?"
-            " WHERE id = ? AND status = 'open'",
-            (msg_ts, remind_due, iid))
-        if cur.rowcount != 1:
+        # Round-5 minor: the flip and the acks-row insert now
+        # commit or roll back TOGETHER - a transient failure of
+        # the insert used to leave the flip uncommitted on this
+        # connection, to be committed by a later unrelated write
+        # with no acks row (a phantom acked state).
+        try:
+            cur = self.conn.execute(
+                "UPDATE incidents SET owner_ack_at = ?, status = 'acked',"
+                " stage = 'remind', next_action_due = ?"
+                " WHERE id = ? AND status = 'open'",
+                (msg_ts, remind_due, iid))
+            if cur.rowcount != 1:
+                self.conn.rollback()
+                return done("late", "incident no longer open")
+            return done("accepted", "ok")
+        except Exception:
             self.conn.rollback()
-            return done("late", "incident no longer open")
-        return done("accepted", "ok")
+            raise
 
     def mark_green(self, *, repo_id, pr, sha, check_name, green_at,
                    source=None, run_id=None, attempt=None, app_id=None,
@@ -532,7 +665,18 @@ class Store:
             # dangerous direction and stays blocked.
             if row["red_at"] and green_at < row["red_at"]:
                 continue  # a green predating its red closes nothing
-            status = "resolved" if row["sent_at"] else "self_resolved"
+            # Round-5 minor: "was it delivered" used to read
+            # sent_at alone, so an incident delivered before its
+            # sent_at stamp landed (the round-4 B1 crash window:
+            # a bridge receipt on file, sent_at still None) was
+            # misclassified self_resolved with a summary notice
+            # instead of resolved with a resolved notice. A
+            # receipt on file, or a successful (not undeliverable)
+            # send/resend delivery row, is delivery too.
+            delivered = bool(row["sent_at"]) \
+                or self.delivery_exists(row["id"], "receipt") \
+                or self._has_successful_send(row["id"])
+            status = "resolved" if delivered else "self_resolved"
             cur = self.conn.execute(
                 "UPDATE incidents SET green_at = ?, status = ?,"
                 " next_action_due = NULL WHERE id = ?"
@@ -540,7 +684,7 @@ class Store:
                 (green_at, status, row["id"]))
             if cur.rowcount != 1:
                 continue  # fix M-K: a concurrent green flipped it
-            kind = "resolved_notice" if row["sent_at"] else "summary_notice"
+            kind = "resolved_notice" if delivered else "summary_notice"
             self.conn.execute(
                 "INSERT INTO deliveries (incident_id, kind, at, detail)"
                 " VALUES (?, ?, ?, NULL)", (row["id"], kind, green_at))
@@ -553,6 +697,30 @@ class Store:
             "SELECT 1 FROM deliveries WHERE incident_id = ? AND kind = ?"
             " LIMIT 1", (iid, kind))
         return cur.fetchone() is not None
+
+    def _has_successful_send(self, iid):
+        """True when a send/resend delivery row exists that is
+        not an ':undeliverable' audit row (round-5 minor, the
+        mark_green delivery classification)."""
+        cur = self.conn.execute(
+            "SELECT 1 FROM deliveries WHERE incident_id = ?"
+            " AND kind IN ('send', 'resend')"
+            " AND (detail IS NULL OR detail NOT LIKE"
+            " '%:undeliverable') LIMIT 1", (iid,))
+        return cur.fetchone() is not None
+
+    def delivery_time_any(self, iid, kind):
+        """The earliest `at` recorded for a delivery kind, any
+        detail (round-5 minor: the engine's receipt stamp used
+        delivery_time_for with detail=None, which matches only
+        NULL-detail rows - a receipt recorded WITH a detail was
+        invisible to the stamp while record_ack's receipt gate
+        accepted it, so the two disagreed)."""
+        cur = self.conn.execute(
+            "SELECT MIN(at) AS at FROM deliveries"
+            " WHERE incident_id = ? AND kind = ?", (iid, kind))
+        row = cur.fetchone()
+        return row["at"] if row is not None else None
 
     def delivery_exists_for(self, iid, kind, detail):
         """Idempotency check for one scheduled stage firing (fix M6):
@@ -581,10 +749,17 @@ class Store:
         return row["at"] if row is not None else None
 
     def pending_notices(self):
-        """Delivery rows queued by mark_green, not yet emitted (M8)."""
+        """Delivery rows queued by mark_green, not yet emitted (M8).
+
+        Round-5 minor: rows marked 'undeliverable' are pending
+        too - the old code marked them emitted permanently, so
+        when a registration later appeared the owed resolution
+        notice was never retried. The engine re-attempts them
+        each tick and overwrites the marker on success."""
         cur = self.conn.execute(
             "SELECT * FROM deliveries WHERE kind IN"
-            " ('resolved_notice', 'summary_notice') AND detail IS NULL"
+            " ('resolved_notice', 'summary_notice')"
+            " AND (detail IS NULL OR detail = 'undeliverable')"
             " ORDER BY id")
         return [dict(r) for r in cur.fetchall()]
 
@@ -690,6 +865,14 @@ class Store:
                 value = normalize_ts(row[field]) if row[field] else None
                 if row[field] != value:
                     updates[field] = value
+            if row["author"] is None and row["target_chat"] is not None:
+                # Round-5 minor: a (no author, chat set) row is
+                # inconsistent - intake only ever stores the pair
+                # from one lookup - and is never repaired by the
+                # engine's re-resolution, which keys on the
+                # author being unknown. The chat cannot be
+                # trusted without its author; clear it.
+                updates["target_chat"] = None
             if row["status"] in ("open", "acked") \
                     and row["next_action_due"] is not None:
                 due = normalize_ts(row["next_action_due"])
@@ -732,6 +915,36 @@ class Store:
                                      + timedelta(seconds=offset)):
                         due = fmt_ts(parse_ts(detected)
                                      + timedelta(seconds=offset))
+                elif row["status"] == "open" \
+                        and row["stage"] == "remind" \
+                        and row["owner_ack_at"]:
+                    # Round-5 minor: the exact-anchor re-anchor
+                    # above never covered remind - a parseable
+                    # remind due anchored exactly to red_at or
+                    # detected_at + 600 kept the wrong anchor.
+                    # Remind runs from the ACK: re-anchor an
+                    # exact match to owner_ack_at + 600.
+                    ack_at = normalize_ts(row["owner_ack_at"])
+                    if ack_at:
+                        for anchor in (red, detected):
+                            if due == fmt_ts(
+                                    parse_ts(anchor)
+                                    + timedelta(seconds=600)):
+                                due = fmt_ts(
+                                    parse_ts(ack_at)
+                                    + timedelta(seconds=600))
+                                break
+                elif row["status"] == "open" \
+                        and row["stage"] == "backup" \
+                        and parse_ts(due) < parse_ts(now_ts()):
+                    # Round-5 minor: a parseable backup due in
+                    # the past was never reset (only the
+                    # unparseable branch was), so the first tick
+                    # after the repair fired a backup storm.
+                    # One interval from the repair itself, like
+                    # the unparseable case.
+                    due = fmt_ts(parse_ts(now_ts())
+                                 + timedelta(seconds=300))
                 if row["next_action_due"] != due:
                     updates["next_action_due"] = due
             if updates:
@@ -772,10 +985,20 @@ class Store:
         (the table used to grow unboundedly)."""
         deleted = 0
         for table in ("acks", "deliveries"):
+            # Round-5 minor: un-emitted notice rows (detail IS
+            # NULL) are the only record that a resolution notice
+            # is still owed; pruning one for age deleted the
+            # obligation silently. They are exempt from the
+            # deliveries prune until emitted.
+            extra = ""
+            if table == "deliveries":
+                extra = " AND NOT (kind IN ('resolved_notice'," \
+                        " 'summary_notice') AND detail IS NULL)"
             cur = self.conn.execute(
                 "DELETE FROM %s WHERE at < ? AND incident_id NOT IN"
                 " (SELECT id FROM incidents WHERE status IN"
-                " ('open', 'acked'))" % table, (before_ts,))
+                " ('open', 'acked'))%s" % (table, extra),
+                (before_ts,))
             deleted += cur.rowcount
         cur = self.conn.execute(
             "DELETE FROM investigations WHERE opened_at < ?",

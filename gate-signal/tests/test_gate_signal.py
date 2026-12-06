@@ -467,6 +467,9 @@ class GateSignalTest(unittest.TestCase):
         eng.tick(inc["detected_at"])
         sent_at = st.get_incident(inc["id"])["sent_at"]
         self.assertIsNotNone(sent_at)
+        # Round-5 setup change (ACK gate call): the bridge
+        # receipt must be on file before the ACK is accepted.
+        st.record_delivery(inc["id"], "receipt", sent_at)
         # The subprocess stamped real-time values; the ACK must
         # be strictly after sent_at (second resolution).
         ack_ts = store_mod.fmt_ts(
@@ -504,7 +507,12 @@ class GateSignalTest(unittest.TestCase):
         # the recorded send instead of racing the same second.
         ack_ts = store_mod.fmt_ts(
             store_mod.parse_ts(sent_at) + timedelta(seconds=2))
+        # Round-5 setup change (ACK gate call): the bridge
+        # writes its delivery receipt before the author's ACK;
+        # record_ack requires it on file.
         outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": iid,
+             "at": sent_at}) + "\n" + json.dumps(
             {"type": "ack", "incident_id": iid,
              "text": "ACK " + iid, "chat_id": "momo-main",
              "sender_id": "momo", "sender_verified": True,
@@ -745,6 +753,11 @@ class GateSignalTest(unittest.TestCase):
     def test_ack_valid_closes_and_latency(self):
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
+        # Round-5 setup change (coordinator ACK gate call
+        # 2026-12-06): record_ack now also requires a bridge
+        # receipt on file; the bridge's receipt is recorded
+        # explicitly here and in the other ACK-acceptance tests.
+        st.record_delivery(inc["id"], "receipt", ts(10))
         accepted, reason = st.record_ack(
             inc["id"], text="ACK " + inc["id"], chat_id="momo-main",
             sender_id="momo", sender_verified=True, msg_ts=ts(42))
@@ -759,7 +772,15 @@ class GateSignalTest(unittest.TestCase):
             ("wrong sender", {"sender_id": "morgiana"}),
             ("wrong chat", {"chat_id": "other-chat"}),
             ("unverified sender", {"sender_verified": False}),
-            ("not after sent_at", {"msg_ts": T0}),
+            # Round-5 M-K expectation change: this case used to
+            # pass msg_ts=T0 (the SAME second as sent_at) and
+            # expect rejection under the old strict-> rule. The
+            # coordinator's round-5 ruling accepts same-second
+            # ACKs (>=), so the rejection case now uses a
+            # strictly earlier message; the same-second
+            # acceptance is pinned by
+            # test_mk_same_second_ack_accepted.
+            ("before sent_at", {"msg_ts": ts(-1)}),
             ("extra words", {"text": None}),  # replaced below
         ]
         for name, override in cases:
@@ -781,6 +802,7 @@ class GateSignalTest(unittest.TestCase):
     def test_ack_second_reply_is_late(self):
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
+        st.record_delivery(inc["id"], "receipt", ts(10))
         kwargs = {"text": "ACK " + inc["id"], "chat_id": "momo-main",
                   "sender_id": "momo", "sender_verified": True}
         accepted, _ = st.record_ack(inc["id"], msg_ts=ts(42), **kwargs)
@@ -788,6 +810,233 @@ class GateSignalTest(unittest.TestCase):
         accepted, reason = st.record_ack(inc["id"], msg_ts=ts(50), **kwargs)
         self.assertFalse(accepted)
         self.assertEqual(reason, "incident no longer open")
+
+    def test_ack_gate_requires_bridge_receipt(self):
+        # Coordinator ACK gate call (2026-12-06): the any-stage
+        # sent_at stamp stands, but record_ack requires BOTH
+        # sent_at set AND a bridge receipt on file (the receipt
+        # is the proof of actual delivery). With sent_at set
+        # but no receipt, the ACK is rejected; once the receipt
+        # lands, the same ACK is accepted.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        self.assertIsNotNone(inc["sent_at"])
+        accepted, reason = st.record_ack(
+            inc["id"], text="ACK " + inc["id"], chat_id="momo-main",
+            sender_id="momo", sender_verified=True, msg_ts=ts(42))
+        self.assertFalse(accepted)
+        self.assertEqual(reason, "no bridge receipt on file")
+        st.record_delivery(inc["id"], "receipt", ts(10))
+        accepted, reason = st.record_ack(
+            inc["id"], text="ACK " + inc["id"], chat_id="momo-main",
+            sender_id="momo", sender_verified=True, msg_ts=ts(42))
+        self.assertTrue(accepted, reason)
+
+    def test_mk_same_second_ack_accepted(self):
+        # Round-5 M-K (MAJOR, coordinator ruling): an ACK in
+        # the SAME second as sent_at used to be rejected by the
+        # strict > comparison, although second-resolution chat
+        # timestamps make it a genuine ACK. The comparison is
+        # >= now: msg_ts == sent_at is accepted (with the
+        # receipt the ACK gate also requires).
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        st.record_delivery(inc["id"], "receipt", T0)
+        accepted, reason = st.record_ack(
+            inc["id"], text="ACK " + inc["id"], chat_id="momo-main",
+            sender_id="momo", sender_verified=True, msg_ts=T0)
+        self.assertTrue(accepted, reason)
+        self.assertEqual(st.get_incident(inc["id"])["owner_ack_at"],
+                         T0)
+
+    def test_b3_garbage_receipt_timestamp_cannot_poison(self):
+        # Round-5 B3 (BLOCKING): a receipt with a malformed
+        # `at` used to be stored raw; the resend-skip stamp
+        # copied it into sent_at, and record_ack's parse then
+        # raised on every genuine ACK - the obligation could
+        # never close. Intake now normalizes: garbage falls
+        # back to the intake time, a future stamp is clamped,
+        # and record_ack itself never raises on a stored
+        # sent_at that does not parse.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": inc["id"],
+             "at": "not-a-timestamp"}) + "\n", encoding="utf-8")
+        result = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(result["receipts"], 1)
+        row = st.conn.execute(
+            "SELECT at FROM deliveries WHERE kind = 'receipt'"
+        ).fetchone()
+        self.assertIsNotNone(store_mod._parse_iso(row["at"]))
+        # A future-stamped receipt is clamped to intake time.
+        outbox2 = self.scratch / "bridge-outbox2.jsonl"
+        outbox2.write_text(json.dumps(
+            {"type": "receipt", "incident_id": inc["id"],
+             "at": "2999-01-01T00:00:00Z"}) + "\n", encoding="utf-8")
+        result = engine_mod.consume_bridge_outbox(st, outbox2)
+        self.assertEqual(result["receipts"], 1)
+        stamps = [r["at"] for r in st.conn.execute(
+            "SELECT at FROM deliveries WHERE kind = 'receipt'")]
+        self.assertTrue(
+            all(not s.startswith("2999") for s in stamps), stamps)
+        self.assertTrue(all(
+            store_mod._parse_iso(s) is not None for s in stamps))
+        # And even a sent_at corrupted directly in the store
+        # (pre-fix rows) cannot make record_ack raise: it is
+        # treated as unset and the ACK is judged, not crashed.
+        st.conn.execute(
+            "UPDATE incidents SET sent_at = 'garbage'"
+            " WHERE id = ?", (inc["id"],))
+        st.conn.commit()
+        accepted, reason = st.record_ack(
+            inc["id"], text="ACK " + inc["id"], chat_id="momo-main",
+            sender_id="momo", sender_verified=True, msg_ts=ts(42))
+        self.assertFalse(accepted)
+        self.assertEqual(reason, "ack not after sent_at")
+
+    def test_mb_heal_after_escalate_first_delivery(self):
+        # Round-5 M-B companion pin: the incident's FIRST
+        # successful delivery is the ESCALATE stage (the author
+        # is registered but has no chat, so send/resend are
+        # undeliverable; the escalate goes to the coordinator
+        # chat). The any-stage stamp (round-4 B1) sets sent_at
+        # from the escalate; the ACK gate then still requires
+        # the bridge receipt - stamped alone is not enough -
+        # and once registration heals (a chat appears) and the
+        # receipt lands, the author's ACK closes the incident.
+        st = self.make_store()
+        no_chat = registration_mod.MappingRegistrationSource(
+            {(REPO_ID, 1372): {"author": "momo",
+                               "target_chat": None}})
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 no_chat, now=T0)
+        iid = result["incident"]["id"]
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append,
+                                coordinator_chat="coord-main",
+                                registration=no_chat)
+        self.assertEqual(eng.tick(T0), [])
+        self.assertEqual(eng.tick(ts(30)), [])
+        actions = eng.tick(ts(60))
+        self.assertEqual([a["kind"] for a in actions], ["escalate"])
+        inc = st.get_incident(iid)
+        self.assertEqual(inc["sent_at"], ts(60))
+        # Registration heals (a chat appears); the ACK is
+        # judged against it at intake - and rejected while no
+        # receipt is on file.
+        healed = registration_mod.MappingRegistrationSource(
+            REGISTRATION)
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        ack_line = json.dumps(
+            {"type": "ack", "incident_id": iid,
+             "text": "ACK " + iid, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(90)})
+        outbox.write_text(ack_line + "\n", encoding="utf-8")
+        result = engine_mod.consume_bridge_outbox(
+            st, outbox, registration=healed)
+        self.assertEqual(result["acks"], 0)
+        self.assertEqual(result["acks_rejected"], 1)
+        self.assertEqual(st.get_incident(iid)["status"], "open")
+        # With the receipt on file the same ACK is accepted.
+        outbox2 = self.scratch / "bridge-outbox2.jsonl"
+        outbox2.write_text(json.dumps(
+            {"type": "receipt", "incident_id": iid,
+             "at": ts(60)}) + "\n" + ack_line + "\n",
+            encoding="utf-8")
+        result = engine_mod.consume_bridge_outbox(
+            st, outbox2, registration=healed)
+        self.assertEqual(result["acks"], 1)
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
+
+    def test_mc_undeliverable_advance_stamps_from_row(self):
+        # Round-5 M-C (MAJOR): the crash window on the
+        # UNDELIVERABLE branch - a delivery row for this firing
+        # exists (an earlier tick sent it, then the chat
+        # vanished before the advance committed). The advance
+        # used to pass no delivered_at, so sent_at was never
+        # stamped and the incident stayed un-ACKable. It now
+        # stamps from the existing row like the delivered
+        # branch.
+        st = self.make_store()
+        result = ingest_payload(st, check_run_payload())
+        iid = result["incident"]["id"]
+        st.record_delivery(iid, "send", T0, detail="due:" + T0)
+        st.update_incident(iid, target_chat=None)
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        eng.tick(T0)
+        inc = st.get_incident(iid)
+        self.assertEqual(sent, [])
+        self.assertEqual(inc["sent_at"], T0)
+        self.assertEqual(inc["stage"], "resend")
+
+    def test_mg_engine_main_prints_failure_summary(self):
+        # Round-5 M-G (MAJOR): engine.main printed NOTHING when
+        # the tick raised - the one run a supervisor inspects
+        # had no machine-readable record. It now prints a
+        # failure summary with tick_error, mirroring
+        # poller.main, and --once still returns 1.
+        import contextlib
+        import io
+        st = self.make_store()
+        receiver.ingest(st, make_event(), REQUIRED, REGISTRATION,
+                        now=T0)
+        argv = ["engine.py", "--db", str(st.path), "--once",
+                "--bridge-outbox",
+                str(self.scratch / "bridge-outbox.jsonl")]
+        buf = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(engine_mod.Engine, "tick",
+                                  side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stdout(buf):
+            rc = engine_mod.main()
+        self.assertEqual(rc, 1)
+        lines = [ln for ln in buf.getvalue().splitlines()
+                 if ln.strip()]
+        summary = json.loads(lines[-1])
+        self.assertTrue(summary["tick_error"])
+        self.assertEqual(summary["actions"], 0)
+
+    def test_m25_nontransient_database_error_skips_entry(self):
+        # Round-5 minor: a NON-transient DatabaseError
+        # (IntegrityError) on one outbox entry used to stop the
+        # consume without advancing - intake wedged behind the
+        # entry forever. It is permanent for that entry now:
+        # skipped, and later entries still apply.
+        import sqlite3 as sql3
+        st2 = self.make_store()
+        inc_b, _ = self.make_sent_incident(st2)
+        result = receiver.ingest(
+            st2, make_event(provider_id=77, run_id=777), REQUIRED,
+            REGISTRATION, now=T0)
+        inc_b2 = result["incident"]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(
+            json.dumps({"type": "receipt",
+                        "incident_id": inc_b2["id"],
+                        "at": ts(10)}) + "\n" +
+            json.dumps({"type": "receipt",
+                        "incident_id": inc_b["id"],
+                        "at": ts(10)}) + "\n", encoding="utf-8")
+        real_record = store_mod.Store.record_delivery
+
+        def flaky(self, iid, kind, at, detail=None):
+            if iid == inc_b2["id"]:
+                raise sql3.IntegrityError("constraint failed")
+            return real_record(self, iid, kind, at, detail)
+
+        with mock.patch.object(store_mod.Store, "record_delivery",
+                               flaky):
+            result = engine_mod.consume_bridge_outbox(st2, outbox)
+        self.assertEqual(result["receipts"], 1)
+        self.assertTrue(st2.delivery_exists(inc_b["id"], "receipt"))
+        self.assertFalse(
+            st2.delivery_exists(inc_b2["id"], "receipt"))
+        again = engine_mod.consume_bridge_outbox(st2, outbox)
+        self.assertEqual(again["receipts"], 0)
 
     def test_b9_fractional_red_at_normalized(self):
         # Fix B9: fractional-seconds and offset red_at forms are
@@ -837,6 +1086,7 @@ class GateSignalTest(unittest.TestCase):
         # old lexicographic compare rejected fractional msg_ts.
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
+        st.record_delivery(inc["id"], "receipt", ts(10))
         accepted, reason = st.record_ack(
             inc["id"], text="ACK " + inc["id"], chat_id="momo-main",
             sender_id="momo", sender_verified=True,
@@ -848,6 +1098,7 @@ class GateSignalTest(unittest.TestCase):
         # Fix (minor): two concurrent valid ACKs — exactly one wins.
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
+        st.record_delivery(inc["id"], "receipt", ts(10))
         db_path = st.path
         results = []
         barrier = threading.Barrier(2)
@@ -1249,6 +1500,7 @@ class GateSignalTest(unittest.TestCase):
         # author's is accepted.
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
+        st.record_delivery(inc["id"], "receipt", ts(10))
         outbox = self.scratch / "bridge-outbox.jsonl"
         outbox.write_text(json.dumps(
             {"type": "ack", "incident_id": inc["id"],
@@ -1260,7 +1512,12 @@ class GateSignalTest(unittest.TestCase):
                                "target_chat": "mallory-main"}})
         result = engine_mod.consume_bridge_outbox(
             st, outbox, registration=reassigned)
-        self.assertEqual(result["acks"], 1)
+        # Round-5 expectation change (intake counts): the
+        # former author's ACK is REJECTED (that is the point of
+        # this test), and rejected ACKs are no longer counted
+        # as applied - they are counted as acks_rejected.
+        self.assertEqual(result["acks"], 0)
+        self.assertEqual(result["acks_rejected"], 1)
         after = st.get_incident(inc["id"])
         self.assertEqual(after["author"], "mallory")
         self.assertEqual(after["status"], "open")
@@ -1305,6 +1562,9 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual([a["kind"] for a in actions], ["resend"])
         inc = st.get_incident(iid)
         self.assertEqual(inc["sent_at"], ts(30))
+        # Round-5 setup change (ACK gate call): the bridge
+        # receipt for the resend must be on file too.
+        st.record_delivery(iid, "receipt", ts(30))
         # And the author's ACK is accepted, closing the obligation.
         accepted, reason = st.record_ack(
             iid, text="ACK " + iid, chat_id="momo-main",
@@ -1334,6 +1594,9 @@ class GateSignalTest(unittest.TestCase):
         eng.tick(ts(300))
         inc = st.get_incident(iid)
         self.assertEqual(inc["sent_at"], T0)
+        # Round-5 setup change (ACK gate call): the bridge
+        # receipt must be on file before the ACK is accepted.
+        st.record_delivery(iid, "receipt", T0)
         # An ACK sent between the real send and the recovery
         # tick is accepted.
         accepted, reason = st.record_ack(
@@ -2528,7 +2791,11 @@ class GateSignalTest(unittest.TestCase):
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
         outbox = self.scratch / "bridge-outbox.jsonl"
+        # Round-5 setup change (ACK gate call): receipt first,
+        # so the first consume's ACK is accepted.
         outbox.write_text(json.dumps({
+            "type": "receipt", "incident_id": inc["id"],
+            "at": ts(10)}) + "\n" + json.dumps({
             "type": "ack", "incident_id": inc["id"],
             "text": "ACK " + inc["id"], "chat_id": "momo-main",
             "sender_id": "momo", "sender_verified": True,
@@ -2539,12 +2806,19 @@ class GateSignalTest(unittest.TestCase):
         st.set_cursor("bridge_outbox_cursor", json.dumps(
             {"inode": cursor["inode"], "offset": cursor["offset"]}))
         replay = engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(replay["acks"], 1)
+        # Round-5 expectation change (intake counts): the
+        # replayed ACK is judged again and rejected as late -
+        # visible as acks_rejected, no longer counted as an
+        # applied ack. The replay itself is what this test pins.
+        self.assertEqual(replay["acks"], 0)
+        self.assertEqual(replay["acks_rejected"], 1)
         st.set_cursor("bridge_outbox_cursor", json.dumps(
             {"inode": cursor["inode"], "offset": -5,
-             "size": cursor["size"], "tail": cursor["tail"]}))
+             "size": cursor["size"], "tail": cursor["tail"],
+             "head": cursor["head"]}))
         replay2 = engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(replay2["acks"], 1)
+        self.assertEqual(replay2["acks"], 0)
+        self.assertEqual(replay2["acks_rejected"], 1)
 
     def test_minor_outbox_error_classification(self):
         # Round-4 minor: the transient/permanent split keyed
@@ -2554,6 +2828,15 @@ class GateSignalTest(unittest.TestCase):
         # permanent and must skip. DatabaseError now stops the
         # consume without advancing (retried next time);
         # ProgrammingError skips and advances.
+        # Round-5 expectation change (fix for the coarse
+        # classification minor): the round-4 form stopped the
+        # consume for EVERY DatabaseError, so a non-transient
+        # one (IntegrityError, malformed DB) wedged intake
+        # behind one entry forever. Only OperationalError is
+        # transient now; other DatabaseErrors skip like
+        # ProgrammingError. The transient half below therefore
+        # raises OperationalError (it raised a plain
+        # DatabaseError in round 4).
         import sqlite3 as sql3
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
@@ -2563,7 +2846,7 @@ class GateSignalTest(unittest.TestCase):
             "at": ts(10)}) + "\n", encoding="utf-8")
         with mock.patch.object(
                 store_mod.Store, "record_delivery",
-                side_effect=sql3.DatabaseError("disk gone")):
+                side_effect=sql3.OperationalError("database is locked")):
             stopped = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(stopped["receipts"], 0)
         retried = engine_mod.consume_bridge_outbox(st, outbox)
@@ -2863,20 +3146,27 @@ class GateSignalTest(unittest.TestCase):
                         "sender_verified": True, "msg_ts": ts(42)}) + "\n",
             encoding="utf-8")
         result = engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(result, {"acks": 1, "receipts": 1})
+        # Round-5 expectation change: the intake summary now
+        # always carries acks_rejected (rejected ACKs are no
+        # longer counted as applied).
+        self.assertEqual(result, {"acks": 1, "receipts": 1,
+                                  "acks_rejected": 0})
         after = st.get_incident(inc["id"])
         self.assertEqual(after["status"], "acked")
         self.assertTrue(st.delivery_exists(inc["id"], "receipt"))
         again = engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(again, {"acks": 0, "receipts": 0})
+        self.assertEqual(again, {"acks": 0, "receipts": 0,
+                                 "acks_rejected": 0})
 
     def test_rb3_outbox_poison_and_rotation(self):
         # Round-2 RB3: one malformed bridge-outbox line used to
         # brick the poller forever (the cursor advanced only after a
         # fully successful consume). Now bad entries are skipped,
-        # the cursor advances past them, a torn final line is held
-        # back, the string "false" is not a verified sender (N14),
-        # and a replaced file restarts cleanly (N3).
+        # the cursor advances past them, the string "false" is not
+        # a verified sender (N14), and a replaced file restarts
+        # cleanly (N3). (Round-5: a torn final line that already
+        # parses as a complete object is consumed immediately -
+        # see the assertions below.)
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
         outbox = self.scratch / "bridge-outbox.jsonl"
@@ -2896,14 +3186,21 @@ class GateSignalTest(unittest.TestCase):
                           json.dumps(good_ack),  # torn: no newline
                           encoding="utf-8")
         result = engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(result, {"acks": 1, "receipts": 1})
-        # The "false"-verified ACK was applied and rejected; the
-        # torn good ACK has not been consumed yet.
-        self.assertEqual(st.get_incident(inc["id"])["status"], "open")
+        # Round-5 expectation changes: (a) the "false"-verified
+        # ACK is counted as acks_rejected, not as an applied ack
+        # (intake counts); (b) the torn final line already
+        # parses as a complete JSON object, so it is consumed
+        # NOW instead of waiting for the next line (the
+        # stranded-final-ACK minor) - the incident is acked by
+        # the first consume already.
+        self.assertEqual(result, {"acks": 1, "receipts": 1,
+                                  "acks_rejected": 1})
+        self.assertEqual(st.get_incident(inc["id"])["status"], "acked")
         with open(outbox, "a", encoding="utf-8") as handle:
             handle.write("\n")
         result = engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(result, {"acks": 1, "receipts": 0})
+        self.assertEqual(result, {"acks": 0, "receipts": 0,
+                                  "acks_rejected": 0})
         self.assertEqual(st.get_incident(inc["id"])["status"], "acked")
         # Rotation: a replaced file (new inode) restarts from 0.
         rotated = self.scratch / "bridge-outbox.new"
@@ -2912,7 +3209,8 @@ class GateSignalTest(unittest.TestCase):
              "at": ts(20)}) + "\n", encoding="utf-8")
         rotated.replace(outbox)
         result = engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(result, {"acks": 0, "receipts": 1})
+        self.assertEqual(result, {"acks": 0, "receipts": 1,
+                                  "acks_rejected": 0})
 
     def test_m10_outbox_truncate_regrow_same_inode(self):
         # Round-3 M10: copytruncate rotation keeps the inode,
@@ -2929,7 +3227,8 @@ class GateSignalTest(unittest.TestCase):
             {"type": "receipt", "incident_id": inc["id"],
              "at": ts(10)}) + "\n", encoding="utf-8")
         result = engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(result, {"acks": 0, "receipts": 1})
+        self.assertEqual(result, {"acks": 0, "receipts": 1,
+                                  "acks_rejected": 0})
         inode_before = outbox.stat().st_ino
         ack = {"type": "ack", "incident_id": inc["id"],
                "text": "ACK " + inc["id"], "chat_id": "momo-main",
@@ -2939,7 +3238,8 @@ class GateSignalTest(unittest.TestCase):
             handle.write(json.dumps(ack) + "\n")
         self.assertEqual(outbox.stat().st_ino, inode_before)
         result = engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(result, {"acks": 1, "receipts": 0})
+        self.assertEqual(result, {"acks": 1, "receipts": 0,
+                                  "acks_rejected": 0})
         self.assertEqual(st.get_incident(inc["id"])["status"],
                          "acked")
 
@@ -2952,7 +3252,12 @@ class GateSignalTest(unittest.TestCase):
         st = self.make_store()
         inc, _ = self.make_sent_incident(st)
         outbox = self.scratch / "bridge-outbox.jsonl"
+        # Round-5 setup change (ACK gate call): the bridge
+        # receipt precedes the ACK in the outbox, as in
+        # production; the flaky failure hits the ACK entry only.
         outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": inc["id"],
+             "at": ts(10)}) + "\n" + json.dumps(
             {"type": "ack", "incident_id": inc["id"],
              "text": "ACK " + inc["id"], "chat_id": "momo-main",
              "sender_id": "momo", "sender_verified": True,
@@ -2971,11 +3276,13 @@ class GateSignalTest(unittest.TestCase):
             first = engine_mod.consume_bridge_outbox(st, outbox)
         finally:
             st.record_ack = real_ack
-        self.assertEqual(first, {"acks": 0, "receipts": 0})
+        self.assertEqual(first, {"acks": 0, "receipts": 1,
+                                 "acks_rejected": 0})
         self.assertEqual(st.get_incident(inc["id"])["status"],
                          "open")
         second = engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(second, {"acks": 1, "receipts": 0})
+        self.assertEqual(second, {"acks": 1, "receipts": 0,
+                                  "acks_rejected": 0})
         self.assertEqual(st.get_incident(inc["id"])["status"],
                          "acked")
 
@@ -2989,13 +3296,17 @@ class GateSignalTest(unittest.TestCase):
         inc, _ = self.make_sent_incident(st)
         st.set_cursor("bridge_outbox_lines", "1")
         outbox = self.scratch / "bridge-outbox.jsonl"
+        # Round-5 setup change (ACK gate call): receipt first.
         outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": inc["id"],
+             "at": ts(10)}) + "\n" + json.dumps(
             {"type": "ack", "incident_id": inc["id"],
              "text": "ACK " + inc["id"], "chat_id": "momo-main",
              "sender_id": "momo", "sender_verified": True,
              "msg_ts": ts(42)}) + "\n", encoding="utf-8")
         result = engine_mod.consume_bridge_outbox(st, outbox)
-        self.assertEqual(result, {"acks": 1, "receipts": 0})
+        self.assertEqual(result, {"acks": 1, "receipts": 1,
+                                  "acks_rejected": 0})
         self.assertEqual(st.get_incident(inc["id"])["status"],
                          "acked")
 
@@ -3571,6 +3882,8 @@ class GateSignalTest(unittest.TestCase):
         self.assertIn("Reply exactly: ACK " + iid, actions[0]["message"])
         inc = st.get_incident(iid)
         self.assertEqual(inc["sent_at"], T0)
+        # Round-5 setup change (ACK gate call): receipt on file.
+        st.record_delivery(iid, "receipt", T0)
         accepted, reason = st.record_ack(
             iid, text="ACK " + iid, chat_id="momo-main", sender_id="momo",
             sender_verified=True, msg_ts=ts(42),

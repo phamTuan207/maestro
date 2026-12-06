@@ -1014,6 +1014,11 @@ def main():
             parser.error("--repo must be ID=owner/name, got %r"
                          % spec)
         repos.append({"id": repo_id, "full_name": full})
+    if args.interval <= 0:
+        # Round-5 minor: a zero/negative interval was accepted
+        # silently and busy-looped the driver (or crashed
+        # time.sleep). argparse owns CLI-shape errors.
+        parser.error("--interval must be positive")
     # Fix M10 (round 4): the token check used to return 2 BEFORE
     # the store, lock, registration and engine were even built,
     # so a token-less run did NO local work at all - no outbox
@@ -1038,7 +1043,15 @@ def main():
               % args.db, file=sys.stderr)
         lock_handle.close()
         return 3
-    store = store_mod.Store(args.db)
+    try:
+        store = store_mod.Store(args.db)
+    except Exception:
+        # Round-5 minor: Store() sat outside any guard in both
+        # mains, so a corrupt DB or a schema failure killed the
+        # driver with a traceback and no JSON record.
+        log.exception("cannot open the store at %s", args.db)
+        lock_handle.close()
+        return 2
     client = GitHubClient(store, token) if token else None
     registration = registration_mod.default_registration()
     if isinstance(registration, registration_mod.NullRegistrationSource):
@@ -1059,6 +1072,10 @@ def main():
     eng = engine_mod.Engine(store, registration=registration)
     outbox = args.bridge_outbox or str(
         Path(args.db).parent / "bridge-outbox.jsonl")
+    # Round-5 minor: an explicitly passed --bridge-outbox is
+    # realpath-resolved like the db - it used to bypass it, so
+    # the same file could be named two ways.
+    outbox = os.path.realpath(outbox)
     while True:
         # Fix M-B (round 2): each cycle step is contained - a failed
         # cycle, intake or tick is logged and the driver lives on;
@@ -1083,7 +1100,7 @@ def main():
                 store, outbox, registration)
         except Exception:
             log.exception("bridge intake failed, continuing")
-            intake = {"acks": 0, "receipts": 0}
+            intake = {"acks": 0, "receipts": 0, "acks_rejected": 0}
             intake_failed = True
         # Fix M9 (round 4): a failed tick is a failure - the old
         # code defaulted tick_actions to 0 and --once returned 0,
@@ -1101,12 +1118,26 @@ def main():
             # pass, poll failure included - the old code printed
             # nothing when the cycle raised, so the one run a
             # supervisor inspects had no machine-readable record.
-            summary = {"poll_error": True}
+            # Round-5 minor: the no-token path is not a poll
+            # ERROR - it is a deliberate skip, and the summary
+            # says so (with the budget state) instead of
+            # mislabeling it poll_error.
+            if client is None:
+                summary = {
+                    "poll_skipped": "no token",
+                    "budget": budget_state(store, store_mod.now_ts(),
+                                           BATCH_PROJECTION)}
+            else:
+                summary = {"poll_error": True}
         summary["intake"] = intake
         summary["tick_actions"] = tick_actions
         # Round-3 minor: undeliverable firings are counted in
         # the summary, not only in the log.
-        summary["undeliverable"] = eng.last_undeliverable
+        # Round-5 minor: on a tick FAILURE the count is the
+        # previous tick's stale value - report None (unknown),
+        # never a stale number dressed as current.
+        summary["undeliverable"] = None if tick_failed \
+            else eng.last_undeliverable
         print(json.dumps(summary))
         if not token:
             print("UNVERIFIED live polling: no GITHUB_TOKEN/"

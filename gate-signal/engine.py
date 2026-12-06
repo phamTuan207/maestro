@@ -199,7 +199,10 @@ def _reresolve_registration(store, registration, iid):
 
 def _apply_outbox_entry(store, entry, registration=None):
     """Validate and apply one bridge outbox entry (fix RB3).
-    Returns "ack", "receipt", or None when the entry is skipped."""
+    Returns "ack", "ack_rejected", "receipt", or None when the
+    entry is skipped. Round-5 minor: a REJECTED ack used to
+    return "ack" too, so the intake summary counted it as
+    applied - rejected ACKs are now counted separately."""
     if not isinstance(entry, dict):
         log.warning("bridge outbox: skipping non-object entry")
         return None
@@ -222,7 +225,7 @@ def _apply_outbox_entry(store, entry, registration=None):
         # Fix M4: the ACK is judged against the CURRENT
         # registration, not the one pinned at insert.
         _reresolve_registration(store, registration, iid)
-        store.record_ack(
+        accepted, _reason = store.record_ack(
             iid, text=text,
             chat_id=entry.get("chat_id"),
             sender_id=entry.get("sender_id"),
@@ -230,12 +233,38 @@ def _apply_outbox_entry(store, entry, registration=None):
                 entry.get("sender_verified")),
             msg_ts=entry.get("msg_ts"),
             replied_to_id=entry.get("reply_to"))
-        return "ack"
+        return "ack" if accepted else "ack_rejected"
     if kind == "receipt":
+        # Fix B3 (round 5): the receipt timestamp is validated
+        # and normalized HERE, at intake. A non-string or
+        # unparseable `at` used to be stored raw (or crash the
+        # stamp later): the resend-skip path stamped it into
+        # sent_at, and record_ack then raised ValueError on
+        # every genuine ACK for the incident - the obligation
+        # could never close. Unparseable falls back to the
+        # intake time; a future stamp is clamped to it (a
+        # receipt cannot prove a delivery that has not
+        # happened yet). A receipt for an unknown incident is
+        # logged and skipped, never stored.
         at = entry.get("at")
-        store.record_delivery(
-            iid, "receipt",
-            at if isinstance(at, str) else store_mod.now_ts())
+        normalized = store_mod.normalize_ts(at) \
+            if isinstance(at, str) else None
+        if normalized is None:
+            if at is not None:
+                log.warning("bridge outbox: receipt for %s has"
+                            " an unparseable at %r; stamping the"
+                            " intake time instead", iid, at)
+            normalized = store_mod.now_ts()
+        elif normalized > store_mod.now_ts():
+            log.warning("bridge outbox: receipt for %s is"
+                        " stamped in the future (%s); clamping"
+                        " to the intake time", iid, normalized)
+            normalized = store_mod.now_ts()
+        if store.get_incident(iid) is None:
+            log.warning("bridge outbox: receipt for unknown"
+                        " incident %s, skipping", iid)
+            return None
+        store.record_delivery(iid, "receipt", normalized)
         return "receipt"
     log.warning("bridge outbox: unknown entry type %r, skipping", kind)
     return None
@@ -264,7 +293,15 @@ def _outbox_offset(store, raw, inode):
     only) is refused too (round-4 minor): without the size and
     tail it cannot detect the copytruncate regrow it was
     accepted under, so honoring it kept the exact hole M10
-    closed. A negative offset is likewise refused."""
+    closed. A negative offset is likewise refused.
+
+    Round-5 minor: the cursor also carries a hash of the file's
+    HEAD window. The tail hash covers only the last TAIL_WINDOW
+    bytes before the offset, so a rewrite confined to bytes
+    below offset-256 with the length preserved passed every
+    check and the rewritten head lines were never re-read; a
+    negative stored size is refused too. A cursor without the
+    head field (pre-round-5) is refused like the round-2 one."""
     raw_cursor = store.get_cursor("bridge_outbox_cursor")
     if raw_cursor:
         try:
@@ -276,15 +313,19 @@ def _outbox_offset(store, raw, inode):
                 return 0
             size = data.get("size")
             tail = data.get("tail")
-            if size is None or tail is None:
+            head = data.get("head")
+            if size is None or tail is None or head is None:
                 log.warning("bridge outbox cursor lacks the"
-                            " size/tail integrity fields;"
+                            " size/tail/head integrity fields;"
                             " replaying from 0")
                 return 0
-            if len(raw) < int(size):
+            if int(size) < 0 or len(raw) < int(size):
                 return 0
             window = raw[max(0, offset - TAIL_WINDOW):offset]
             if hashlib.sha256(window).hexdigest() != tail:
+                return 0
+            if hashlib.sha256(
+                    raw[:TAIL_WINDOW]).hexdigest() != head:
                 return 0
             return offset
         except (ValueError, KeyError, TypeError):
@@ -326,7 +367,7 @@ def consume_bridge_outbox(store, path, registration=None):
     WITHOUT advancing past the entry, so a valid ACK is retried
     next consume instead of being lost like a poisoned line.
     """
-    result = {"acks": 0, "receipts": 0}
+    result = {"acks": 0, "receipts": 0, "acks_rejected": 0}
     path = Path(path)
     try:
         handle = open(path, "rb")
@@ -345,12 +386,59 @@ def consume_bridge_outbox(store, path, registration=None):
         inode = snapshot.st_ino
         raw = handle.read(snapshot.st_size)
     offset = _outbox_offset(store, raw, inode)
+
+    def apply_entry(entry):
+        """Apply one parsed entry and count it. Returns False
+        when the consume must stop WITHOUT advancing past the
+        entry (a transient store failure; the entry is retried
+        next consume)."""
+        try:
+            applied = _apply_outbox_entry(store, entry,
+                                          registration)
+        except (sqlite3.InterfaceError, sqlite3.ProgrammingError):
+            # Round-4 minor: a closed connection or cross-thread
+            # misuse is deterministic for this entry, not
+            # transient - treating it as transient wedged intake
+            # behind the same entry on every consume forever.
+            log.exception("bridge outbox: entry hit a permanent"
+                          " store error, skipping")
+            return True
+        except sqlite3.OperationalError:
+            # Locked past busy_timeout: stop WITHOUT advancing,
+            # so the entry is retried next consume.
+            log.exception("bridge outbox: transient store failure;"
+                          " this entry is retried next consume")
+            return False
+        except sqlite3.DatabaseError:
+            # Round-5 minor: the round-4 code stopped the
+            # consume for EVERY DatabaseError, so a NON-transient
+            # one (IntegrityError, a malformed database) wedged
+            # intake behind the same entry forever. Only
+            # OperationalError is transient; the rest are
+            # permanent for this entry and skipped.
+            log.exception("bridge outbox: entry hit a permanent"
+                          " store error, skipping")
+            return True
+        except Exception:
+            log.exception("bridge outbox: entry failed, skipping")
+            return True
+        if applied == "ack":
+            result["acks"] += 1
+        elif applied == "ack_rejected":
+            result["acks_rejected"] += 1
+        elif applied == "receipt":
+            result["receipts"] += 1
+        return True
+
     chunk = raw[offset:]
+    tail = b""
     if chunk and not chunk.endswith(b"\n"):
         cut = chunk.rfind(b"\n")
+        tail = chunk[cut + 1:] if cut >= 0 else chunk
         chunk = chunk[:cut + 1] if cut >= 0 else b""
     consumed = 0
     pos = 0
+    stopped = False
     while pos < len(chunk):
         nl = chunk.find(b"\n", pos)
         if nl < 0:
@@ -368,39 +456,33 @@ def consume_bridge_outbox(store, path, registration=None):
             log.warning("bridge outbox: skipping non-JSON line")
             consumed = line_end
             continue
-        try:
-            applied = _apply_outbox_entry(store, entry, registration)
-        except (sqlite3.InterfaceError, sqlite3.ProgrammingError):
-            # Round-4 minor: a closed connection or cross-thread
-            # misuse is deterministic for this entry, not
-            # transient - treating it as transient wedged intake
-            # behind the same entry on every consume forever.
-            log.exception("bridge outbox: entry hit a permanent"
-                          " store error, skipping")
-            consumed = line_end
-            continue
-        except sqlite3.DatabaseError:
-            # OperationalError (locked past busy_timeout) and
-            # other transient DatabaseErrors: stop WITHOUT
-            # advancing, so the entry is retried next consume.
-            log.exception("bridge outbox: transient store failure;"
-                          " this entry is retried next consume")
+        if not apply_entry(entry):
+            stopped = True
             break
-        except Exception:
-            log.exception("bridge outbox: entry failed, skipping")
-            consumed = line_end
-            continue
         consumed = line_end
-        if applied == "ack":
-            result["acks"] += 1
-        elif applied == "receipt":
-            result["receipts"] += 1
     new_offset = offset + consumed
+    if tail and not stopped:
+        # Round-5 minor: the torn final line used to be held
+        # until the NEXT line arrived - for a quiet bridge that
+        # can be forever, stranding a complete final ACK. When
+        # the unterminated tail already parses as a complete
+        # JSON object it is consumed now (application is
+        # idempotent: ACKs are first-wins, receipts deduped);
+        # an unparseable tail is a mid-append write and stays
+        # held.
+        try:
+            entry = json.loads(
+                tail.decode("utf-8", "replace").strip())
+        except ValueError:
+            entry = None
+        if isinstance(entry, dict) and apply_entry(entry):
+            new_offset = len(raw)
     store.set_cursor("bridge_outbox_cursor", json.dumps(
         {"inode": inode, "offset": new_offset, "size": len(raw),
          "tail": hashlib.sha256(
              raw[max(0, new_offset - TAIL_WINDOW):new_offset]
-         ).hexdigest()}))
+         ).hexdigest(),
+         "head": hashlib.sha256(raw[:TAIL_WINDOW]).hexdigest()}))
     return result
 
 
@@ -523,17 +605,24 @@ class Engine:
         # still needs the current target. The null source stays
         # exempt, as there.)
         target_chat = inc["target_chat"]
+        author = inc["author"]
         if self.registration is not None and not isinstance(
                 self.registration,
                 registration_mod.NullRegistrationSource):
             try:
-                _author, target_chat = registration_mod.resolve(
+                # Round-5 minor: the re-resolved AUTHOR is used
+                # for the action too - the notice target moved
+                # to the current chat (round-4 fix) while the
+                # author stayed the stored one, so the bridge
+                # combined a new chat with a stale author.
+                author, target_chat = registration_mod.resolve(
                     self.registration, inc["repo_id"],
                     inc["pr_number"])
             except Exception:
                 log.exception("notice for %s: registration"
                               " resolution failed; using the"
                               " stored target", inc["id"])
+                author = inc["author"]
                 target_chat = inc["target_chat"]
         if row["kind"] == "resolved_notice":
             message = "RESOLVED %s green, no action needed" % inc["id"]
@@ -542,7 +631,7 @@ class Engine:
                        " no action needed" % inc["id"])
         action = {
             "incident_id": inc["id"], "kind": row["kind"],
-            "author": inc["author"], "target_chat": target_chat,
+            "author": author, "target_chat": target_chat,
             "repo": inc["repo"], "pr": inc["pr_number"],
             "check": inc["check_name"], "at": now,
             "message": message,
@@ -551,8 +640,14 @@ class Engine:
             # Undeliverable (B2 ruling): no chat to notify; the
             # notice is recorded as such, never sent nowhere.
             # (Fix M5: a blank stored chat is no chat.)
-            log.warning("notice %s for %s undeliverable: no"
-                        " target chat", row["kind"], inc["id"])
+            # Round-5 minor: the 'undeliverable' marker no
+            # longer consumes the notice - pending_notices
+            # returns it again next tick, so a registration that
+            # appears later still gets the notice delivered.
+            # The warning fires on the first attempt only.
+            if row["detail"] != "undeliverable":
+                log.warning("notice %s for %s undeliverable: no"
+                            " target chat", row["kind"], inc["id"])
             self.store.mark_notice_emitted(row["id"],
                                            "undeliverable")
             return None
@@ -566,6 +661,20 @@ class Engine:
                 and inc["next_action_due"] <= now \
                 and inc["status"] in ("open", "acked"):
             stage = inc["stage"]
+            if stage not in ("send", "resend", "escalate",
+                             "takeover", "backup", "remind"):
+                # Round-5 minor: a corrupt stage value (a bad
+                # manual edit, a torn write) used to spin this
+                # loop forever - _advance's if-chain fell
+                # through, the row never changed, and the tick
+                # never returned, starving every other incident
+                # and the drivers' --once. Park the row (clear
+                # its due) and stop working it.
+                log.error("incident %s has unknown stage %r;"
+                          " parking it", inc["id"], stage)
+                self.store.update_incident(
+                    inc["id"], next_action_due=None)
+                break
             if inc["status"] == "acked" and stage != "remind":
                 break
             if stage == "resend" and self.store.delivery_exists(
@@ -574,12 +683,17 @@ class Engine:
                 # visible; resending would be a duplicate wake.
                 # The receipt row's time is the delivery evidence
                 # for the sent_at stamp (fix B1/M7, round 4).
+                # Round-5 minor: the stamp reads the earliest
+                # receipt with ANY detail (delivery_time_any) -
+                # the old NULL-detail-only lookup missed receipts
+                # recorded with a detail, while record_ack's
+                # gate accepted them.
                 log.info("resend skipped for %s: receipt on file",
                          inc["id"])
                 self._advance(
                     inc, stage, now,
-                    delivered_at=self.store.delivery_time_for(
-                        inc["id"], "receipt", None))
+                    delivered_at=self.store.delivery_time_any(
+                        inc["id"], "receipt"))
                 inc = self.store.get_incident(inc["id"])
                 continue
             action = {
@@ -618,7 +732,19 @@ class Engine:
                             detail=due_key + ":undeliverable")
                         log.warning("undeliverable %s for %s: no"
                                     " target chat", stage, inc["id"])
-                self._advance(inc, stage, now)
+                # Round-5 M-C: when a delivery row for this exact
+                # firing already exists (the crash window: the
+                # send and its record committed, the advance did
+                # not, and the chat has since vanished), the
+                # advance stamps sent_at from that row like the
+                # delivered branch does - the undeliverable
+                # branch used to pass no delivered_at, so the
+                # stamp was lost and the healed incident stayed
+                # un-ACKable.
+                self._advance(
+                    inc, stage, now,
+                    delivered_at=self.store.delivery_time_for(
+                        inc["id"], stage, due_key))
                 inc = self.store.get_incident(inc["id"])
                 continue
             # DECISION (fix M-G, round 2): record-first is
@@ -735,9 +861,20 @@ def main():
                         help="who took over (with --takeover)")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
+    if args.interval <= 0:
+        # Round-5 minor: a zero/negative interval was accepted
+        # silently and busy-looped the driver (or crashed
+        # time.sleep in the poller). argparse owns CLI-shape
+        # errors.
+        parser.error("--interval must be positive")
     # Round-4 minor: resolve symlinks once so the db, its lock
     # and the default outbox all name the same real files.
+    # Round-5 minor: an explicitly passed --bridge-outbox is
+    # resolved too - it used to bypass the realpath the db
+    # gets, so the same file could be named two ways.
     args.db = os.path.realpath(args.db)
+    if args.bridge_outbox:
+        args.bridge_outbox = os.path.realpath(args.bridge_outbox)
     logging.basicConfig(level=logging.INFO)
     # Round-3 minor: a bare --db filename has dirname "" and
     # makedirs("") raised; only create a directory when named.
@@ -757,11 +894,22 @@ def main():
     try:
         fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        # Round-5 minor: diagnostics go to stderr (poller.main
+        # already did); on stdout the refusal line corrupted
+        # the JSON summary stream a supervisor parses.
         print("another gate-signal driver holds %s.lock; exiting"
-              % args.db)
+              % args.db, file=sys.stderr)
         lock_handle.close()
         return 3
-    store = store_mod.Store(args.db)
+    try:
+        store = store_mod.Store(args.db)
+    except Exception:
+        # Round-5 minor: Store() sat outside any guard in both
+        # mains, so a corrupt DB or a schema failure killed the
+        # driver with a traceback and no JSON record.
+        log.exception("cannot open the store at %s", args.db)
+        lock_handle.close()
+        return 2
     if args.takeover:
         row = store.record_takeover(args.takeover, store_mod.now_ts(),
                                     by=args.by)
@@ -798,7 +946,7 @@ def main():
                                            registration)
         except Exception:
             log.exception("bridge intake failed, continuing")
-            intake = {"acks": 0, "receipts": 0}
+            intake = {"acks": 0, "receipts": 0, "acks_rejected": 0}
             failed = True
         try:
             actions = eng.tick()
@@ -807,7 +955,15 @@ def main():
                               "undeliverable":
                                   eng.last_undeliverable}))
         except Exception:
+            # Round-5 M-G: a failed tick used to print NOTHING -
+            # the one run a supervisor inspects had no
+            # machine-readable record (poller.main prints a
+            # failure summary since round 4). Mirror it.
             log.exception("escalation tick failed, continuing")
+            print(json.dumps({"intake": intake, "actions": 0,
+                              "undeliverable":
+                                  eng.last_undeliverable,
+                              "tick_error": True}))
             failed = True
         if args.once:
             lock_handle.close()
