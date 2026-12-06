@@ -479,9 +479,36 @@ def _pr_views(prs):
 
 
 CLOSED_MAX_PAGES = 10
+# Safety bound on total page requests in one closed walk,
+# including uncharged 304 pages (fix M1/M3, round 4).
+CLOSED_MAX_REQUESTS = 100
 
 
-def _fetch_closed_pages(store, client, url, last_poll):
+def _updated_before(pr, dt):
+    """True when a closed-list entry's updated_at is strictly
+    before dt, comparing parsed datetimes (round-4 minor: the
+    old string compare sorted a fractional-second timestamp
+    before the whole-second cursor - "...T08:00:00.123Z" <
+    "...T08:00:00Z" lexicographically - so a page could stop
+    early and the filter could exclude a genuinely newer
+    close). An entry with no parseable updated_at is never
+    "older": the walk does not stop on unknown age."""
+    if not isinstance(pr, dict):
+        return False
+    parsed = store_mod._parse_iso(pr.get("updated_at") or "")
+    return parsed is not None and parsed < dt
+
+
+def _at_or_after(text, dt):
+    """Parsed-datetime >= for the closed-PR filter (round-4
+    minor, same string-compare class as _updated_before)."""
+    if dt is None:
+        return False
+    parsed = store_mod._parse_iso(text or "")
+    return parsed is not None and parsed >= dt
+
+
+def _fetch_closed_pages(store, client, url, last_poll, now=None):
     """Bounded closed-PR walk (coordinator ruling 2026-12-06, fix
     round 3 - replaces the round-2 M-H bound).
 
@@ -494,25 +521,68 @@ def _fetch_closed_pages(store, client, url, last_poll):
     page is entirely older than the last_poll cursor - every
     later page is older still. A hard page cap bounds even the
     first cycle, which has no cursor (round-3 minor: first-cycle
-    closed pages were uncapped). Every page is a charged request,
-    counted by the client as usual. Returns (ok, items); ok is
-    False on a failed page, and the caller then skips closed
-    reconciliation for this cycle."""
+    closed pages were uncapped). Every 200 page is a charged
+    request, counted by the client as usual.
+
+    Round-4 hardening (fixes M1, M3):
+    - Every page passes the budget admission gate before it is
+      fetched. The round-3 walk checked the cap once before
+      starting and could then spend CLOSED_MAX_PAGES past it,
+      falsifying the documented bound.
+    - Each page URL carries its own ETag, persisted by the
+      caller after ingest like every other lane; the walk used
+      to discard ETags and pay full price every cycle. A 304
+      page is uncharged and was already reconciled when it last
+      changed, so it contributes no items, does not consume the
+      page budget, and the walk follows its next link when the
+      response offers one.
+
+    Returns a dict: ok (False on a failed page or a refused
+    gate - the caller then skips closed reconciliation AND
+    leaves last_poll untouched, fix M2), items, etags,
+    truncated (the page cap stopped the walk while more pages
+    were on offer), oldest (the oldest updated_at visited -
+    the fix M3 cursor candidate)."""
+    result = {"ok": False, "items": None, "etags": {},
+              "truncated": False, "oldest": None}
     items = []
     current = url
-    pages = 0
-    while current and pages < CLOSED_MAX_PAGES:
-        status, data, _etag, headers = client.get(current)
+    fetched = 0
+    requests = 0
+    last_poll_dt = store_mod._parse_iso(last_poll) if last_poll \
+        else None
+    while current and fetched < CLOSED_MAX_PAGES \
+            and requests < CLOSED_MAX_REQUESTS:
+        if _cap_reached(store, now):
+            log.warning("budget hard cap reached; closed-PR walk"
+                        " stopped at %s", current)
+            return result
+        status, data, etag, headers = client.get(
+            current, store.get_cursor("etag:" + current))
+        requests += 1
+        if status == 304:
+            current = _next_link(headers)
+            continue
         if status != 200 or not isinstance(data, list):
-            return False, None
+            return result
+        if etag:
+            result["etags"][current] = etag
         items.extend(data)
-        pages += 1
-        if last_poll and data and all(
-                ((pr.get("updated_at") if isinstance(pr, dict)
-                  else None) or "") < last_poll for pr in data):
-            break  # a full page older than the cursor: stop
-        current = _next_link(headers)
-    return True, items
+        fetched += 1
+        if last_poll_dt is not None and data and all(
+                _updated_before(pr, last_poll_dt) for pr in data):
+            current = None  # a full page older than the cursor
+        else:
+            current = _next_link(headers)
+            if current and fetched >= CLOSED_MAX_PAGES:
+                result["truncated"] = True
+    result["ok"] = True
+    result["items"] = items
+    stamps = [pr.get("updated_at") for pr in items
+              if isinstance(pr, dict) and pr.get("updated_at")]
+    if stamps:
+        result["oldest"] = min(stamps)
+    return result
 
 
 def _fetch_pr_events(store, client, repo, pr, cap_exempt=False,
@@ -626,6 +696,7 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
         repo_view = {"id": repo["id"], "full_name": full}
         pulls_etags = {}
         closed_etags = {}
+        new_last_poll = None  # fix M2: set only on a completed walk
         if summary["budget"] == "stop":
             # Stop mode spends nothing on list fetches; it degrades
             # to open-red-only checking over the persisted PR list.
@@ -656,6 +727,8 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                                          json.dumps(views))
                         pulls_etags.update(etags2)
             last_poll = store.get_cursor("last_poll:%s" % repo["id"])
+            last_poll_dt = store_mod._parse_iso(last_poll) \
+                if last_poll else None
             # Fix M-H (round 3, coordinator ruling): the closed
             # walk is bounded by the updated-desc stop rule plus a
             # hard page cap - see _fetch_closed_pages. (The round-2
@@ -665,31 +738,50 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
             # only when it carries an open incident.
             closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
                           "&direction=desc&per_page=100" % (API, full))
+            walk = {"ok": False, "items": None, "etags": {},
+                    "truncated": False, "oldest": None}
             if _cap_reached(store, now):
                 # Fix M13: the closed walk is charged work; at the
                 # cap it is skipped, not spent past the cap.
                 log.warning("budget hard cap reached; closed-PR"
                             " walk skipped for %s", full)
-                ok_c, closed = False, None
             else:
                 try:
-                    ok_c, closed = _fetch_closed_pages(
-                        store, client, closed_url, last_poll)
+                    walk = _fetch_closed_pages(
+                        store, client, closed_url, last_poll, now)
                 except Exception:
                     log.exception("closed-PR walk failed for %s;"
                                   " skipping it this cycle", full)
-                    ok_c, closed = False, None
-            if ok_c and closed:
+            closed_etags.update(walk["etags"])
+            if walk["ok"] and walk["items"]:
                 open_numbers = {view["number"] for view in views}
-                for view in _pr_views(closed):
+                for view in _pr_views(walk["items"]):
                     if view["number"] in open_numbers:
                         continue
                     if store.has_open_incident(repo["id"],
                                                 view["number"]) \
-                            or (last_poll is not None
-                                and (view["updated_at"] or "")
-                                >= last_poll):
+                            or _at_or_after(view.get("updated_at"),
+                                            last_poll_dt):
                         views.append(view)
+            # Fix M2/M3 (round 4): last_poll means "closed PRs
+            # updated after this were reconciled", so it advances
+            # ONLY when the closed walk actually ran successfully
+            # - never in stop mode, never on a skipped or failed
+            # walk (a red on a PR that closed during such a window
+            # used to fall behind the cursor and never reconcile).
+            # When the walk truncated at the page cap, the cursor
+            # advances only to the oldest updated_at actually
+            # visited, so the unvisited tail stays ahead of the
+            # cursor and is re-walked as the churn subsides.
+            if walk["ok"]:
+                if walk["truncated"] and walk["oldest"]:
+                    if last_poll is None \
+                            or walk["oldest"] > last_poll:
+                        new_last_poll = walk["oldest"]
+                    else:
+                        new_last_poll = last_poll
+                else:
+                    new_last_poll = now
         for pr in views:
             try:
                 _process_pr(store, client, repo, repo_view, pr, now,
@@ -706,7 +798,9 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                 summary["failed_prs"] += 1
         _persist_etags(store, pulls_etags, now)
         _persist_etags(store, closed_etags, now)
-        store.set_cursor("last_poll:%s" % repo["id"], now)
+        if new_last_poll is not None:
+            store.set_cursor("last_poll:%s" % repo["id"],
+                             new_last_poll)
     # Fix N12 (round 2): prune week-idle etag pairs and month-old
     # history of closed incidents, so the cursor and history tables
     # stop growing without bound.

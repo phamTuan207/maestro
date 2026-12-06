@@ -1899,6 +1899,135 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(len(closed_fetches),
                          poller.CLOSED_MAX_PAGES)
 
+    def test_m1_closed_walk_per_page_cap_gate(self):
+        # Round-4 M1: the closed walk checked the budget cap
+        # once before starting, then paged up to CLOSED_MAX_PAGES
+        # past it - the documented "admission before every list
+        # request" bound was false on this path (899 + pulls 1 +
+        # walk 10 = 909 was reachable). Every page now passes the
+        # admission gate: from 898 charged, the pulls fetch lands
+        # on 899, ONE closed page lands exactly on 900, and the
+        # gate refuses the second page.
+        st = self.make_store()
+        self.fill_rate_log(st, 898)
+        closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
+                      "&direction=desc&per_page=100" % (API, REPO))
+        routes = repo_routes([pr_obj(1372)])
+        url = closed_url
+        for page_no in range(1, 6):
+            nxt = closed_url + "&page=%d" % (page_no + 1)
+            routes[url] = (200, [{"number": 5000 + page_no,
+                                  "head": {"sha": SHA},
+                                  "base": {"ref": "main"},
+                                  "updated_at": T0}], None,
+                           {"Link": '<%s>; rel="next"' % nxt})
+            url = nxt
+        client = ChargingFakeClient(routes, st)
+        poller.poll_cycle(st, client,
+                          [{"id": REPO_ID, "full_name": REPO}], T0,
+                          REGISTRATION)
+        self.assertEqual(st.count_requests_total(), 900)
+        closed_fetches = [u for u in client.fetched
+                          if "state=closed" in u]
+        self.assertEqual(len(closed_fetches), 1)
+
+    def test_m2_last_poll_not_advanced_on_failed_walk(self):
+        # Round-4 M2: last_poll advanced at the end of EVERY
+        # cycle, including cycles whose closed walk failed or
+        # was skipped - a PR that went red and closed inside
+        # such a window fell behind the advanced cursor and was
+        # never reconciled by any later cycle. The cursor now
+        # advances only when the walk actually ran successfully.
+        st = self.make_store()
+        closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
+                      "&direction=desc&per_page=100" % (API, REPO))
+        routes = repo_routes([pr_obj(1372)])
+        routes[closed_url] = (200, [], None)
+        client = FakeClient(routes)
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID),
+                         T0)
+        # Cycle 2: the closed walk fails outright (500).
+        routes[closed_url] = (500, None, None)
+        client.routes = routes
+        poller.poll_cycle(st, client, repos, ts(100),
+                          REGISTRATION)
+        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID),
+                         T0)
+        # A PR closed at ts(50), inside the failed window...
+        routes[closed_url] = (200, [{"number": 6001,
+                                     "head": {"sha": SHA},
+                                     "base": {"ref": "main"},
+                                     "updated_at": ts(50)}], None)
+        client.routes = routes
+        poller.poll_cycle(st, client, repos, ts(200),
+                          REGISTRATION)
+        # ...is still reconciled by the next successful walk,
+        # because the cursor never jumped past it.
+        self.assertEqual(st.get_cursor("pr_sha:%s:6001" % REPO_ID),
+                         SHA)
+        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID),
+                         ts(200))
+
+    def test_m3_truncated_walk_cursor_stops_at_oldest_visited(self):
+        # Round-4 M3: when the closed walk truncated at the page
+        # cap, last_poll still advanced to now, and the next
+        # cycle's stop rule stranded every unvisited page
+        # forever. The cursor now advances only to the oldest
+        # updated_at actually visited, so the tail stays ahead
+        # of the cursor and the next walk re-walks the frontier
+        # instead of stopping at page 1.
+        st = self.make_store()
+        closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
+                      "&direction=desc&per_page=100" % (API, REPO))
+        routes = repo_routes([pr_obj(1372)])
+        url = closed_url
+        for page_no in range(1, 13):
+            nxt = closed_url + "&page=%d" % (page_no + 1)
+            routes[url] = (200, [{"number": 7000 + page_no,
+                                  "head": {"sha": SHA},
+                                  "base": {"ref": "main"},
+                                  "updated_at":
+                                      ts(100 * (13 - page_no))}],
+                           None,
+                           {"Link": '<%s>; rel="next"' % nxt})
+            url = nxt
+        client = FakeClient(routes)
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        poller.poll_cycle(st, client, repos, ts(5000),
+                          REGISTRATION)
+        # 10 pages visited (ts(1200) down to ts(300)); the
+        # cursor stops at the oldest VISITED stamp, not now.
+        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID),
+                         ts(300))
+        client.fetched.clear()
+        poller.poll_cycle(st, client, repos, ts(6000),
+                          REGISTRATION)
+        closed_fetches = [u for u in client.fetched
+                          if "state=closed" in u]
+        self.assertEqual(len(closed_fetches),
+                         poller.CLOSED_MAX_PAGES)
+        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID),
+                         ts(300))
+
+    def test_minor_fractional_timestamps_compare_as_datetimes(self):
+        # Round-4 minor: the closed-walk stop rule and filter
+        # compared timestamps as strings; a fractional-second
+        # stamp sorts BEFORE the whole-second cursor
+        # lexicographically ("." < "Z") although it is NEWER.
+        cursor = store_mod.parse_ts(T0)
+        frac = "2026-12-05T13:38:00.123Z"
+        self.assertFalse(poller._updated_before(
+            {"updated_at": frac}, cursor))
+        self.assertTrue(poller._at_or_after(frac, cursor))
+        self.assertTrue(poller._updated_before(
+            {"updated_at": T0}, store_mod.parse_ts(ts(1))))
+        self.assertFalse(poller._updated_before(
+            {"updated_at": None}, cursor))
+        self.assertFalse(poller._updated_before(
+            {"updated_at": "garbage"}, cursor))
+
     def test_mi_corrupt_prs_cursor_degrades(self):
         # Round-2 M-I: a corrupt cached PR-list cursor used to crash
         # poll_cycle on every cycle. It now degrades: the stop-mode
@@ -1979,7 +2108,13 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(st.get_cursor("pr_sha:%s:2002" % REPO_ID),
                          SHA)
         self.assertIsNone(st.get_cursor("pr_sha:%s:1372" % REPO_ID))
-        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID), T0)
+        # EXPECTATION CHANGED in round 4 (named): this assertion
+        # used to pin last_poll == T0 (the cycle completed). The
+        # FakeClient has no closed-walk route, so the walk fails
+        # (404) - and under fix M2 a failed walk must NOT advance
+        # last_poll, or a red closing in that window is lost. The
+        # containment property under test here is unchanged.
+        self.assertIsNone(st.get_cursor("last_poll:%s" % REPO_ID))
         self.assertEqual(summary["failed_prs"], 0)
 
     def test_m2_multipage_list_skips_first_page_etag(self):
