@@ -4073,15 +4073,20 @@ class GateSignalTest(unittest.TestCase):
         # replayed ACK is judged again and rejected as late -
         # visible as acks_rejected, no longer counted as an
         # applied ack. The replay itself is what this test pins.
+        # Round-7 expectation change (R7-m2): a replayed ACK
+        # whose incident the original ACK already closed no
+        # longer counts as a rejection in the summary - the
+        # obligation was met; the attempt still lands in the
+        # acks table. Both replays below therefore report 0.
         self.assertEqual(replay["acks"], 0)
-        self.assertEqual(replay["acks_rejected"], 1)
+        self.assertEqual(replay["acks_rejected"], 0)
         st.set_cursor("bridge_outbox_cursor", json.dumps(
             {"inode": cursor["inode"], "offset": -5,
              "size": cursor["size"], "tail": cursor["tail"],
              "head": cursor["head"]}))
         replay2 = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(replay2["acks"], 0)
-        self.assertEqual(replay2["acks_rejected"], 1)
+        self.assertEqual(replay2["acks_rejected"], 0)
 
     def test_minor_outbox_error_classification(self):
         # Round-4 minor: the transient/permanent split keyed
