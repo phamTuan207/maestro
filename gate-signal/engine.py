@@ -31,9 +31,17 @@ the message is known visible and the resend is skipped.
 The default sender appends JSON lines to an outbox file next to the
 store; momo's bridge plugs in later by replacing the callable. This
 build sends nothing to any chat.
+
+Single writer (fix M-C, round 2): the standalone driver takes the
+same <db>.lock flock as poller.main and refuses to start while
+another driver holds it, so exactly one process ever ticks a given
+store; that is what closes the check-then-record double-send
+window between two drivers. (The webhook lane never ticks; it only
+ingests, under WAL + busy_timeout.)
 """
 
 import argparse
+import fcntl
 import json
 import logging
 import os
@@ -442,6 +450,15 @@ def main():
                                     by=args.by)
         print(json.dumps(row))
         return 0 if row else 2
+    # Fix M-C: same single-writer flock as poller.main - a second
+    # driver (poller or standalone engine) refuses to start.
+    lock_handle = open(args.db + ".lock", "a+")
+    try:
+        fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another gate-signal driver holds %s.lock; exiting"
+              % args.db)
+        return 3
     eng = Engine(store)
     outbox = args.bridge_outbox or str(
         Path(args.db).parent / "bridge-outbox.jsonl")
