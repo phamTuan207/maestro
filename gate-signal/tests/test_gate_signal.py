@@ -1,7 +1,10 @@
 """Tests for the gate-signal relay core (store, receiver, engine, poller).
 
-Stdlib unittest only. File-backed stores live in a scratch directory
-next to this file (never /tmp) and are removed on teardown.
+Stdlib unittest only. File-backed stores live in a per-test unique
+scratch directory under the runtime area (never /tmp): pid, test
+method and a random suffix, so concurrent suite processes can
+never share or delete each other's databases (fix round 2,
+hermeticity). Teardown removes only the test's own directory.
 Run: python3 -m unittest discover -s tests -p 'test_gate_signal.py' -v
 """
 
@@ -15,6 +18,7 @@ import shutil
 import sys
 import threading
 import unittest
+import uuid
 from unittest import mock
 from datetime import timedelta
 from http.server import ThreadingHTTPServer
@@ -83,18 +87,27 @@ def make_event(**overrides):
 
 class GateSignalTest(unittest.TestCase):
     def setUp(self):
-        # Minor fix: scratch databases live OUTSIDE the repo tree
-        # (runtime area), so a test run can never dirty the worktree.
-        self.scratch = Path(os.environ.get(
+        # Scratch databases live OUTSIDE the repo tree (runtime
+        # area), so a test run can never dirty the worktree.
+        # Hermeticity (round 2): the directory is unique per test -
+        # pid, method name and a random suffix - because the old
+        # shared root let concurrent suite processes rmtree each
+        # other's live databases (disk I/O errors, 38/49 flakes).
+        base = Path(os.environ.get(
             "GATE_SIGNAL_TEST_SCRATCH",
             os.path.expanduser(
                 "~/workspace/gate-signal-relay/test-scratch")))
+        self.scratch = base / ("%d-%s-%s" % (
+            os.getpid(), self._testMethodName, uuid.uuid4().hex[:8]))
         self.scratch.mkdir(parents=True, exist_ok=True)
         self.stores = []
 
     def tearDown(self):
         for st in self.stores:
-            st.close()
+            try:
+                st.close()
+            except Exception:
+                pass
         shutil.rmtree(self.scratch, ignore_errors=True)
 
     def make_store(self, name="relay.db"):
