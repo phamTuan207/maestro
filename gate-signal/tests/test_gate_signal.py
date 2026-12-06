@@ -1216,6 +1216,45 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(st.get_incident(second["incident"]["id"])["status"],
                          "open")
 
+    def test_ma_supersede_race_single_open(self):
+        # Round-2 M-A: two lanes inserting attempts 2 and 3 of one
+        # run at the same moment used to both see an empty lineage
+        # and both land `open`. Under BEGIN IMMEDIATE they
+        # serialize: exactly one stays open, the other is
+        # superseded (or born superseded). Repeated rounds.
+        for round_no in range(5):
+            st = self.make_store("race%d.db" % round_no)
+            db_path = st.path
+            barrier = threading.Barrier(2)
+            errors = []
+
+            def worker(event):
+                other = Store(db_path)
+                try:
+                    barrier.wait(timeout=15)
+                    receiver.ingest(other, event, REQUIRED,
+                                    REGISTRATION, now=T0)
+                except Exception as exc:  # collected, asserted below
+                    errors.append(exc)
+                finally:
+                    other.close()
+
+            threads = [
+                threading.Thread(target=worker, args=(make_event(
+                    attempt=2, provider_id=44, red_at=ts(60)),)),
+                threading.Thread(target=worker, args=(make_event(
+                    attempt=3, provider_id=45, red_at=ts(120)),)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
+            self.assertEqual(errors, [])
+            cur = st.conn.execute(
+                "SELECT status FROM incidents ORDER BY attempt")
+            self.assertEqual([r["status"] for r in cur.fetchall()],
+                             ["superseded", "open"])
+
     def test_b10_migration_old_schema(self):
         # Fix B10 migration: a pre-fix DB (UNIQUE without attempt) is
         # rebuilt on open and then accepts two attempts of one run.

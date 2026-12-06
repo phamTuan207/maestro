@@ -260,6 +260,21 @@ class Store:
         existing = self._row(cur.fetchone())
         if existing is not None:
             return existing, False
+        # Fix M-A (round 2): the lineage read, the born-superseded
+        # decision, the INSERT and the supersede updates run under
+        # BEGIN IMMEDIATE. The old check-then-insert let two lanes
+        # arriving together both see an empty lineage and both
+        # insert `open` (the supersede race).
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            return self._insert_in_lineage(inc, iid)
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def _insert_in_lineage(self, inc, iid):
+        """The transactional half of insert_incident (fix M-A):
+        runs with the write lock held; commits before returning."""
         # Fix RB1 (round 2): lineage rows become plain dicts here.
         # _later_in_lineage reads keys a sqlite3.Row does not have
         # (it has source_type, not source, and no .get); passing the
