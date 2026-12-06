@@ -19,7 +19,16 @@ class ProfilesTest(unittest.TestCase):
 
     def test_render_codex(self):
         argv = render_command("codex", model="m1", prompt="do it")
-        self.assertEqual(argv, ["codex", "exec", "-m", "m1", "do it"])
+        self.assertEqual(
+            argv,
+            ["codex", "exec", "--sandbox", "workspace-write",
+             "-c", 'approval_policy="never"', "-m", "m1", "do it"],
+        )
+
+    def test_render_codex_sandbox_override(self):
+        argv = render_command("codex", model="m1", prompt="do it",
+                              sandbox="read-only")
+        self.assertEqual(argv[3], "read-only")
 
     def test_render_missing_param_is_an_error(self):
         with self.assertRaises(ValueError):

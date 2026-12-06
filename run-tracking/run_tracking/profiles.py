@@ -17,9 +17,21 @@ CHECK_DEADLINE_S = 3600
 
 PROFILES = {
     "codex": {
-        "argv_template": ["codex", "exec", "-m", "{model}", "{prompt}"],
+        # A detached run can never wait for an interactive
+        # approval: the approval policy is pinned to "never" and
+        # writes are bounded by the sandbox. Without this, codex
+        # exec's write approval is auto-denied headlessly and the
+        # run exits 0 having produced nothing (rehearsal run 01,
+        # 2026-12-07: correctly surfaced by the wrapper as
+        # publish_failed, product missing).
+        "argv_template": [
+            "codex", "exec", "--sandbox", "{sandbox}",
+            "-c", 'approval_policy="never"',
+            "-m", "{model}", "{prompt}",
+        ],
         "check_deadline_s": CHECK_DEADLINE_S,
-        "params": ["model", "prompt"],
+        "params": ["model", "prompt", "sandbox"],
+        "defaults": {"sandbox": "workspace-write"},
     },
     "opencode": {
         "argv_template": ["opencode", "run", "-m", "{model}", "{prompt}"],
@@ -44,10 +56,11 @@ def render_command(kind: str, **params) -> list[str]:
     parameter must be supplied; an unknown kind or a missing
     parameter is an error, never a guess."""
     profile = PROFILES[kind]
-    missing = [p for p in profile["params"] if p not in params]
+    merged = {**profile.get("defaults", {}), **params}
+    missing = [p for p in profile["params"] if p not in merged]
     if missing:
         raise ValueError(f"profile {kind} missing params: {missing}")
     argv = []
     for part in profile["argv_template"]:
-        argv.append(part.format(**{k: str(v) for k, v in params.items()}))
+        argv.append(part.format(**{k: str(v) for k, v in merged.items()}))
     return argv
