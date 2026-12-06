@@ -465,10 +465,18 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                                          json.dumps(views))
                         pulls_etags.update(etags2)
             last_poll = store.get_cursor("last_poll:%s" % repo["id"])
+            # Fix M-H (round 2): the closed walk is bounded by
+            # since=last_poll. Unbounded, one close event used to
+            # re-page the entire closed history and reconcile every
+            # closed PR (755 requests for 250 closed PRs). On the
+            # first cycle there is no baseline, so a closed PR is
+            # reconciled only when it carries an open incident.
+            closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
+                          "&direction=desc&per_page=100" % (API, full))
+            if last_poll:
+                closed_url += "&since=" + last_poll
             ok_c, closed, closed_etags = _fetch_pages(
-                store, client,
-                "%s/repos/%s/pulls?state=closed&sort=updated"
-                "&direction=desc&per_page=100" % (API, full))
+                store, client, closed_url)
             if ok_c and closed:
                 open_numbers = {view["number"] for view in views}
                 for pr in closed:
@@ -477,8 +485,9 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                         continue
                     if store.has_open_incident(repo["id"],
                                                 view["number"]) \
-                            or last_poll is None \
-                            or (view["updated_at"] or "") >= last_poll:
+                            or (last_poll is not None
+                                and (view["updated_at"] or "")
+                                >= last_poll):
                         views.append(view)
         for pr in views:
             try:

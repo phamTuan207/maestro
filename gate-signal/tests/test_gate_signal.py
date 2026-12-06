@@ -1118,6 +1118,31 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(st.get_cursor("pr_sha:%s:1372" % REPO_ID), SHA)
         self.assertEqual(st.get_cursor("pr_sha:%s:2002" % REPO_ID), SHA)
 
+    def test_mh_closed_walk_bounded(self):
+        # Round-2 M-H: the closed-PR walk used to reconcile every
+        # closed PR on the first cycle (3 requests each, unbounded).
+        # Now a first cycle reconciles a closed PR only when it has
+        # an open incident, and later cycles bound the fetch with
+        # since=last_poll and reconcile only newer closes.
+        st = self.make_store()
+        closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
+                      "&direction=desc&per_page=100" % (API, REPO))
+        closed1 = {"number": 3001, "head": {"sha": SHA},
+                   "base": {"ref": "main"}, "updated_at": T0}
+        routes = repo_routes([pr_obj(1372)])
+        routes[closed_url] = (200, [closed1], None)
+        client = FakeClient(routes)
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+        self.assertIsNone(st.get_cursor("pr_sha:%s:3001" % REPO_ID))
+        closed2 = dict(closed1, updated_at=ts(200))
+        routes[closed_url + "&since=" + T0] = (200, [closed2], None)
+        client.routes = routes
+        client.fetched.clear()
+        poller.poll_cycle(st, client, repos, ts(300), REGISTRATION)
+        self.assertIn(closed_url + "&since=" + T0, client.fetched)
+        self.assertEqual(st.get_cursor("pr_sha:%s:3001" % REPO_ID), SHA)
+
     def test_m19_slow_cycle_opens_investigation(self):
         # Fix M19: a cycle that cannot finish in 10 minutes opens an
         # investigation with the missing hour range.
