@@ -1191,6 +1191,70 @@ class GateSignalTest(unittest.TestCase):
                                   "acks_rejected": 0})
         self.assertEqual(st.get_incident(iid)["status"], "acked")
 
+    def test_n4_slug_collision_keeps_both_reds(self):
+        # Round-6 N4 (MAJOR): two distinct check names that
+        # slugify identically ("Arch Guard!" and "arch-guard")
+        # used to mint the SAME incident id; the id lookup in
+        # insert_incident returned the first row as a
+        # duplicate and the second check's red was never
+        # recorded - the collision could ignore a red, the
+        # opposite of the round-5 README residual's claim. The
+        # id now carries a hash of the raw check name.
+        st = self.make_store()
+        first = receiver.ingest(
+            st, make_event(check_name="Arch Guard!"),
+            {"Arch Guard!", "arch-guard"}, REGISTRATION, now=T0)
+        second = receiver.ingest(
+            st, make_event(check_name="arch-guard"),
+            {"Arch Guard!", "arch-guard"}, REGISTRATION, now=T0)
+        self.assertEqual(first["status"], "created")
+        self.assertEqual(second["status"], "created")
+        self.assertNotEqual(first["incident"]["id"],
+                            second["incident"]["id"])
+        self.assertEqual(st.count_incidents(), 2)
+
+    def test_n6_delivery_time_any_compares_parsed(self):
+        # Round-6 n6 (MINOR): delivery_time_any used string
+        # MIN, which sorts a fractional-second stamp before an
+        # EARLIER whole-second one. The earliest is picked by
+        # parsed time now.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        st.record_delivery(inc["id"], "receipt",
+                           "2026-12-05T13:38:00.500Z")
+        st.record_delivery(inc["id"], "receipt", T0)
+        self.assertEqual(
+            st.delivery_time_any(inc["id"], "receipt"), T0)
+
+    def test_n9_same_id_coercion_int_str_only(self):
+        # Round-6 n9 (MINOR): record_ack's same_id string
+        # coercion matched across unrelated types - a float
+        # sender 42.0 compared equal to the stored author
+        # "42.0", and True to "True". The coercion is
+        # int<->str only now; exact matches still work.
+        st = self.make_store()
+        reg = registration_mod.MappingRegistrationSource(
+            {(REPO_ID, 1372): {"author": "42.0",
+                               "target_chat": "momo-main"}})
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 reg, now=T0)
+        iid = result["incident"]["id"]
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        eng.tick(T0)
+        st.record_delivery(iid, "receipt", ts(10))
+        accepted, reason = st.record_ack(
+            iid, text="ACK " + iid, chat_id="momo-main",
+            sender_id=42.0, sender_verified=True, msg_ts=ts(42))
+        self.assertFalse(accepted)
+        self.assertEqual(reason,
+                         "sender is not the verified author")
+        accepted, reason = st.record_ack(
+            iid, text="ACK " + iid, chat_id="momo-main",
+            sender_id="42.0", sender_verified=True,
+            msg_ts=ts(42))
+        self.assertTrue(accepted, reason)
+
     def test_mb_heal_after_escalate_first_delivery(self):
         # Round-5 M-B companion pin: the incident's FIRST
         # successful delivery is the ESCALATE stage (the author
@@ -4507,6 +4571,36 @@ class GateSignalTest(unittest.TestCase):
         st2 = Store(path)
         self.stores.append(st2)
         self.assertIsNone(st2.get_incident(iid)["sent_at"])
+
+    def test_m36_undeliverable_notice_not_pruned(self):
+        # Round-6 m36 (MINOR, round-5 PARTIAL): prune_history
+        # exempted un-emitted notices only when detail IS
+        # NULL; a notice marked 'undeliverable' was never
+        # sent, is still returned by pending_notices, yet
+        # could be pruned after 30 days while still owed. The
+        # exemption covers the 'undeliverable' marker too.
+        st = self.make_store()
+        result = ingest_payload(st, check_run_payload())
+        iid = result["incident"]["id"]
+        green = check_run_payload(id=90000000009,
+                                  conclusion="success",
+                                  completed_at=ts(300))
+        outcome = ingest_payload(st, green, now=ts(300))
+        self.assertEqual(outcome["status"], "green")
+        self.assertEqual(st.get_incident(iid)["status"],
+                         "self_resolved")
+        rows = st.pending_notices()
+        self.assertEqual(len(rows), 1)
+        st.mark_notice_emitted(rows[0]["id"], "undeliverable")
+        # Age the notice row well past the prune horizon.
+        st.conn.execute(
+            "UPDATE deliveries SET at = ? WHERE id = ?",
+            ("2026-01-01T00:00:00Z", rows[0]["id"]))
+        st.conn.commit()
+        st.prune_history(ts(4000))
+        remaining = st.pending_notices()
+        self.assertEqual([r["id"] for r in remaining],
+                         [rows[0]["id"]])
 
     def test_minor_prune_orphans_and_investigations(self):
         # Round-4 minors: prune_history kept ack/delivery rows

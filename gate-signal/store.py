@@ -6,6 +6,7 @@ rule and durable escalation state from the G1.1 agreement draft
 (sections 1, 3, 4 and 5 of gate-signal-incident-ack-draft.md).
 """
 
+import hashlib
 import re
 import sqlite3
 import time
@@ -93,9 +94,21 @@ def check_slug(name):
 
 
 def incident_id(repo_id, pr, sha, source, check_name, provider_id, run_id, attempt):
-    return "gs-%s-%s-%s-%s-%s-%s-%s-%s" % (
+    # Round-6 N4: the id's check segment carries a short hash
+    # of the RAW check name next to the slug. Two distinct
+    # names that slugify identically ("Arch Guard!" and
+    # "arch-guard") used to mint the SAME id; insert_incident's
+    # id lookup then returned the first row as a "duplicate"
+    # and the second check's red was never recorded - the
+    # collision could ignore a red, the opposite of what the
+    # round-5 README residual claimed. The hash keeps distinct
+    # names distinct, matching the UNIQUE constraint, which
+    # always keyed on the raw name.
+    name_hash = hashlib.sha256(
+        check_name.encode("utf-8")).hexdigest()[:8]
+    return "gs-%s-%s-%s-%s-%s-%s-%s-%s-%s" % (
         repo_id, pr, sha, source, check_slug(check_name),
-        provider_id, run_id, attempt)
+        name_hash, provider_id, run_id, attempt)
 
 
 INCIDENTS_SQL = """
@@ -596,9 +609,20 @@ class Store:
             # be strict ==, so a numeric id from one lane never
             # matched the stored string form (or the reverse).
             # When both sides are set, compare string forms too.
+            # Round-6 n9: the string coercion is int<->str ONLY -
+            # the old form also matched across unrelated types
+            # (True vs "True", 42.0 vs "42.0"), which can make a
+            # wrong sender or chat compare equal.
             if a is None or b is None:
                 return a == b
-            return a == b or str(a) == str(b)
+            if a == b:
+                return True
+            if isinstance(a, bool) or isinstance(b, bool):
+                return False
+            if isinstance(a, (int, str)) \
+                    and isinstance(b, (int, str)):
+                return str(a) == str(b)
+            return False
 
         if inc is None:
             return done("invalid", "unknown incident")
@@ -778,12 +802,27 @@ class Store:
         delivery_time_for with detail=None, which matches only
         NULL-detail rows - a receipt recorded WITH a detail was
         invisible to the stamp while record_ack's receipt gate
-        accepted it, so the two disagreed)."""
+        accepted it, so the two disagreed).
+
+        Round-6 n6: the earliest is picked by PARSED time, not
+        string MIN - a fractional-second stamp sorts before a
+        whole-second one lexicographically ("...00.500Z" <
+        "...00Z") although it is later. Unparseable stamps
+        sort last; intake writes canonical stamps, so this is
+        latent hardening for rows written directly."""
         cur = self.conn.execute(
-            "SELECT MIN(at) AS at FROM deliveries"
+            "SELECT at FROM deliveries"
             " WHERE incident_id = ? AND kind = ?", (iid, kind))
-        row = cur.fetchone()
-        return row["at"] if row is not None else None
+        stamps = [row["at"] for row in cur.fetchall()]
+        if not stamps:
+            return None
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+
+        def stamp_key(stamp):
+            parsed = _parse_iso(stamp)
+            return (parsed is None, parsed or epoch)
+
+        return min(stamps, key=stamp_key)
 
     def delivery_exists_for(self, iid, kind, detail):
         """Idempotency check for one scheduled stage firing (fix M6):
@@ -1073,11 +1112,22 @@ class Store:
             # NULL) are the only record that a resolution notice
             # is still owed; pruning one for age deleted the
             # obligation silently. They are exempt from the
-            # deliveries prune until emitted.
+            # deliveries prune until emitted (round-6 m36: the
+            # 'undeliverable'-marked ones are owed too and are
+            # exempt on the same terms).
             extra = ""
             if table == "deliveries":
+                # Round-6 m36: notices marked 'undeliverable'
+                # are still owed (pending_notices returns them
+                # for retry once a registration appears), so
+                # they are exempt from the prune exactly like
+                # un-emitted (NULL detail) ones - the round-5
+                # exemption covered only detail IS NULL, so an
+                # undeliverable notice could be pruned at 30
+                # days while still owed.
                 extra = " AND NOT (kind IN ('resolved_notice'," \
-                        " 'summary_notice') AND detail IS NULL)"
+                        " 'summary_notice') AND (detail IS NULL" \
+                        " OR detail = 'undeliverable'))"
             cur = self.conn.execute(
                 "DELETE FROM %s WHERE at < ? AND incident_id NOT IN"
                 " (SELECT id FROM incidents WHERE status IN"

@@ -90,17 +90,18 @@ on `<db>.lock`; the webhook receiver never ticks.
   a work-ADMISSION cap (fix M13, round 3) - admission is checked
   before every list request, every PR batch and the single
   status fetch (the status fetch was the last ungated one until
-  round 5, fix M-E), and admitted work
-  may finish past 900 by at most one batch projection (4 charged
-  requests, protection fetch included), plus the stop-mode
-  open-red re-checks (at most 8 charged requests per open PR per
-  cycle: the protection fetch, up to 3 pages each for check-runs
-  and workflow runs, and the single status fetch). Stop mode
-  degrades to open-red-only, never to blindness.
+  round 5, fix M-E). Gated work alone never pushes the charged
+  count past 900; the only overshoot is the cap-exempt stop-mode
+  open-red re-check lane (at most 8 charged requests per open PR
+  per cycle: the protection fetch, up to 3 pages each for
+  check-runs and workflow runs, and the single status fetch).
+  Stop mode degrades to open-red-only, never to blindness.
 - The closed-PR walk (ruling 2026-12-06) reads
   `pulls?state=closed&sort=updated&direction=desc`, stops after
   the first page entirely older than the last poll, and is
-  hard-capped at 10 pages per repo per cycle. (GitHub's
+  capped at 10 fetched (200) pages and 100 total page requests
+  per repo per cycle - 304 pages do not consume the page cap,
+  only the requests cap. (GitHub's
   `GET /pulls` has no `since` parameter; the round-2 `&since=`
   was silently ignored.) Every page passes the budget admission
   gate and carries a per-page ETag, like every other list
@@ -141,29 +142,37 @@ on `<db>.lock`; the webhook receiver never ticks.
   deleted at cycle end. Pruning `outbox.jsonl` is the bridge's
   job, not the receiver's.
 
-## Accepted residuals (documented round 5)
+## Accepted residuals (documented round 5, corrected round 6)
 
-Two findings from the review rounds are carried as documented
-residuals, not code fixes:
+One finding from the review rounds is carried as a documented
+residual, not a code fix:
 
 - Webhook HMAC replay (round-4 minor 15): the signature check
   has no timestamp or nonce, so a captured, validly signed
   delivery can be replayed and will verify. The accepted
   mitigation is that ingest is idempotent end to end: a
   replayed red dedupes to the existing incident (no second
-  obligation), a replayed green re-runs the same conditional
-  close, and ACKs are first-wins. A replay therefore cannot
-  create work, only re-confirm it. Closing the hole properly
-  needs a delivery-id/nonce store keyed on
-  `X-GitHub-Delivery`, which is bridge/deployment scope.
-- check_slug collisions (round-4 minor 17): two distinct
-  check names that slugify to the same gate-list entry (the
-  slug is lowercase alphanumerics and dashes, truncated to 48
-  chars) share one requiredness entry. The gate list is
-  operator-curated and tiny, so a collision is visible at
-  configuration time; requiredness fails toward treating the
-  check as required for both names, never toward ignoring a
-  red.
+  obligation). The residual risk is stated plainly (round-6
+  correction of the round-5 wording): a replayed GREEN is not
+  a mere re-confirmation - it re-runs the conditional close
+  against CURRENT state, so replaying an old green after a
+  new red for the same check can close a live incident.
+  (ACKs do not travel the webhook channel and are not part of
+  this mitigation; they are first-wins on the bridge intake.)
+  Closing the hole properly needs a delivery-id/nonce store
+  keyed on `X-GitHub-Delivery`, which is bridge/deployment
+  scope.
+
+Fixed in code instead (round 6, N4): check-name slug
+collisions (round-4 minor 17) were carried as a residual in
+round 5 on a description that did not match the code - the
+slug is used only inside the incident id, never for
+requiredness, and two distinct names slugifying identically
+("Arch Guard!" / "arch-guard") minted the same incident id,
+so the second check's red was deduped away and never
+recorded. The incident id now carries a short hash of the
+raw check name next to the slug, so distinct names stay
+distinct, matching the store's UNIQUE constraint.
 
 ## Tests
 
