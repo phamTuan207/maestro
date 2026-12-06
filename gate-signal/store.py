@@ -333,7 +333,14 @@ class Store:
         invalid dates (2026-13-45T99:99:99Z): the GLOB alone
         passed them, they parse to None, and the row was never
         repaired. Month/day/hour/minute/second ranges are
-        range-checked in SQL per field."""
+        range-checked in SQL per field.
+
+        Round-7 R7-m1: the range checks still passed
+        CALENDAR-invalid dates - Feb 30, Apr 31, Feb 29 in a
+        non-leap year, and second=60 (the old bound allowed
+        the leap second the parser rejects). Probe (a) now
+        also checks day-per-month with the leap-year rule in
+        SQL, and the second bound is 59."""
         fields = ("detected_at", "red_at", "sent_at", "owner_ack_at",
                   "takeover_at", "green_at", "next_action_due")
         where = " OR ".join(
@@ -342,8 +349,18 @@ class Store:
             " OR substr(%s, 9, 2) NOT BETWEEN '01' AND '31'"
             " OR substr(%s, 12, 2) > '23'"
             " OR substr(%s, 15, 2) > '59'"
-            " OR substr(%s, 18, 2) > '60')"
-            % ((field, field, self._CANONICAL_TS_GLOB) + (field,) * 5)
+            " OR substr(%s, 18, 2) > '59'"
+            " OR (substr(%s, 6, 2) IN ('04', '06', '09', '11')"
+            " AND substr(%s, 9, 2) > '30')"
+            " OR (substr(%s, 6, 2) = '02'"
+            " AND substr(%s, 9, 2) > '29')"
+            " OR (substr(%s, 6, 2) = '02'"
+            " AND substr(%s, 9, 2) = '29'"
+            " AND NOT (CAST(substr(%s, 1, 4) AS INTEGER) %% 4 = 0"
+            " AND (CAST(substr(%s, 1, 4) AS INTEGER) %% 100 != 0"
+            " OR CAST(substr(%s, 1, 4) AS INTEGER) %% 400 = 0))))"
+            % ((field, field, self._CANONICAL_TS_GLOB)
+               + (field,) * 14)
             for field in fields)
         row = self.conn.execute(
             "SELECT 1 FROM incidents WHERE %s LIMIT 1"

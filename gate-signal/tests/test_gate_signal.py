@@ -5014,6 +5014,62 @@ class GateSignalTest(unittest.TestCase):
         self.stores.append(st2)
         self.assertIsNone(st2.get_incident(iid)["sent_at"])
 
+    def test_r7m1_calendar_invalid_dates_repaired(self):
+        # Round-7 R7-m1 (MINOR; the n3/m14/round-4-item-13
+        # sliver): probe (a) range-checked the canonical fields
+        # but not CALENDAR validity - Feb 30, Apr 31, Feb 29 in
+        # a non-leap year and second=60 all passed (day <= 31,
+        # second <= 60) although none of them parses, so the
+        # rows were never repaired. The probe now checks
+        # day-per-month with the leap-year rule, and the second
+        # bound is 59.
+        for index, bad in enumerate((
+                "2026-02-30T00:00:00Z", "2026-04-31T00:00:00Z",
+                "2025-02-29T00:00:00Z", "2026-01-01T00:00:60Z")):
+            with self.subTest(bad=bad):
+                st = self.make_store("cal%d.db" % index)
+                result = ingest_payload(st, check_run_payload())
+                iid = result["incident"]["id"]
+                path = st.path
+                st.conn.execute(
+                    "UPDATE incidents SET sent_at = ?"
+                    " WHERE id = ?", (bad, iid))
+                st.conn.commit()
+                st.close()
+                st2 = Store(path)
+                self.stores.append(st2)
+                self.assertIsNone(
+                    st2.get_incident(iid)["sent_at"])
+        # A leap-valid Feb 29 is a real timestamp: it survives
+        # the reopen in normalized form, unchanged.
+        st = self.make_store("cal-leap.db")
+        result = ingest_payload(st, check_run_payload())
+        iid = result["incident"]["id"]
+        path = st.path
+        st.conn.execute(
+            "UPDATE incidents SET sent_at ="
+            " '2024-02-29T00:00:00Z' WHERE id = ?", (iid,))
+        st.conn.commit()
+        st.close()
+        st2 = Store(path)
+        self.stores.append(st2)
+        self.assertEqual(st2.get_incident(iid)["sent_at"],
+                         "2024-02-29T00:00:00Z")
+        # And a Feb-30 stamp in green_at - a field with no
+        # self-healing path - is cleared by the repair too.
+        st = self.make_store("cal-green.db")
+        result = ingest_payload(st, check_run_payload())
+        iid = result["incident"]["id"]
+        path = st.path
+        st.conn.execute(
+            "UPDATE incidents SET green_at ="
+            " '2026-02-30T00:00:00Z' WHERE id = ?", (iid,))
+        st.conn.commit()
+        st.close()
+        st2 = Store(path)
+        self.stores.append(st2)
+        self.assertIsNone(st2.get_incident(iid)["green_at"])
+
     def test_m36_undeliverable_notice_not_pruned(self):
         # Round-6 m36 (MINOR, round-5 PARTIAL): prune_history
         # exempted un-emitted notices only when detail IS
