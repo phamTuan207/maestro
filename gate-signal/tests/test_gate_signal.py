@@ -247,6 +247,65 @@ class GateSignalTest(unittest.TestCase):
             server.server_close()
         self.assertEqual(st.count_incidents(), 0)
 
+    def test_m11_drain_bounded_and_server_survives(self):
+        # Round-4 M11: the round-3 drain read the DECLARED
+        # Content-Length with no cap and no timeout, before
+        # authentication - a client claiming a huge length and
+        # trickling pinned the handler thread forever. The
+        # drain is now capped at MAX_BODY under a socket
+        # timeout; a fully-sent oversized body still gets its
+        # deterministic 413 and the server stays responsive.
+        st = self.make_store()
+        server = self._serve(receiver.make_handler(
+            st, REQUIRED, REGISTRATION, secret=SECRET))
+        try:
+            big = "x" * (receiver.MAX_BODY + 100000)
+            self.assertEqual(self._post_raw(server, big), 413)
+            self.assertEqual(
+                self._post(server, check_run_payload()), 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_m11_drain_trickle_times_out(self):
+        # Round-4 M11: headers claim an astronomical length and
+        # no body ever arrives - the handler must still resolve
+        # the connection (413) within the drain timeout instead
+        # of blocking on rfile.read forever.
+        import socket
+        st = self.make_store()
+        server = self._serve(receiver.make_handler(
+            st, REQUIRED, REGISTRATION, secret=SECRET))
+        try:
+            with mock.patch.object(receiver, "DRAIN_TIMEOUT_SECONDS",
+                                   1):
+                sock = socket.create_connection(
+                    ("127.0.0.1", server.server_address[1]),
+                    timeout=10)
+                try:
+                    sock.sendall(
+                        b"POST /webhook HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Content-Length: 1099511627776\r\n"
+                        b"\r\n")
+                    sock.settimeout(10)
+                    data = b""
+                    try:
+                        while b"\r\n\r\n" not in data:
+                            chunk = sock.recv(4096)
+                            if not chunk:
+                                break
+                            data += chunk
+                    except socket.timeout:
+                        self.fail("drain did not time out; the"
+                                  " handler thread stayed pinned")
+                    self.assertIn(b"413", data.split(b"\r\n")[0])
+                finally:
+                    sock.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_m8_nonstring_webhook_secret_fails_closed(self):
         # Round-3 M8: {"webhook_secret": 123} used to pass
         # webhook_secret() unchecked; signature_ok then raised

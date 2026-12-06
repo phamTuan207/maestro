@@ -38,6 +38,12 @@ log = logging.getLogger("gate-signal.receiver")
 
 MAX_BODY = 1000000
 
+# Fix M11 (round 4): bound for the pre-auth oversized-body
+# drain - at most MAX_BODY bytes are read, and the socket may
+# block at most this long waiting for them. A module constant
+# so tests can shrink it.
+DRAIN_TIMEOUT_SECONDS = 10
+
 
 def webhook_secret(config_path=None):
     """Webhook HMAC secret (fix B5). Sources, in order: the
@@ -46,8 +52,15 @@ def webhook_secret(config_path=None):
     --config. The secret never lives in git. Returns None when no
     secret is configured; the handler then fails closed."""
     secret = os.environ.get("GATE_SIGNAL_WEBHOOK_SECRET")
-    if secret:
+    if secret and secret.strip():
         return secret
+    if secret:
+        # Round-4 minor: a whitespace-only env secret passed the
+        # truthiness check here while the file branch rejected
+        # blank values - an HMAC key of spaces, accepted.
+        log.error("GATE_SIGNAL_WEBHOOK_SECRET is whitespace only;"
+                  " failing closed")
+        return None
     path = config_path or os.environ.get("GATE_SIGNAL_CONFIG")
     if path:
         try:
@@ -61,7 +74,7 @@ def webhook_secret(config_path=None):
                 return None
             value = config.get("webhook_secret")
             if value is not None and not (isinstance(value, str)
-                                          and value):
+                                          and value.strip()):
                 # Fix M8 (round 3): the secret VALUE was never
                 # type-checked; {"webhook_secret": 123} reached
                 # signature_ok, whose .encode() raised out of
@@ -78,7 +91,11 @@ def webhook_secret(config_path=None):
 
 def signature_ok(secret, body, header):
     """Verify X-Hub-Signature-256 over the raw body (fix B5)."""
-    if not secret or not header or not header.startswith("sha256="):
+    if not isinstance(secret, str) or not secret \
+            or not header or not header.startswith("sha256="):
+        # Round-4 minor: a non-string secret (defense in depth -
+        # webhook_secret already type-checks) raised on .encode
+        # instead of failing closed.
         return False
     expected = "sha256=" + hmac.new(
         secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
@@ -407,12 +424,28 @@ def make_handler(store, required_checks=None, registration=None,
                 # suite flaked with BrokenPipeError (~1 run in 10,
                 # always this test). Draining first makes the 413
                 # deterministic.
-                remaining = length
-                while remaining > 0:
-                    chunk = self.rfile.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
+                # Fix M11 (round 4): the drain itself is bounded -
+                # it used to read the DECLARED length with no cap
+                # and no timeout, before authentication, so a
+                # client claiming 2^63 bytes and trickling (or
+                # sending nothing) pinned the handler thread
+                # forever. The drain now reads at most MAX_BODY
+                # bytes under a socket timeout; the 413 stands
+                # either way, and an incomplete drain just closes
+                # the connection.
+                try:
+                    self.connection.settimeout(DRAIN_TIMEOUT_SECONDS)
+                    remaining = min(length, MAX_BODY)
+                    while remaining > 0:
+                        chunk = self.rfile.read(
+                            min(65536, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                except OSError:
+                    log.warning("oversized-body drain incomplete"
+                                " for %s; replying 413 anyway",
+                                self.path)
                 self._reply(413, {"status": "malformed",
                                   "reason": "body too large"})
                 return
@@ -431,7 +464,10 @@ def make_handler(store, required_checks=None, registration=None,
                 return
             try:
                 payload = json.loads(body.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                # Round-4 minor: a deeply nested body raised
+                # RecursionError out of json.loads - an uncaught
+                # 500 instead of this clean 400.
                 self._reply(400, {"status": "malformed",
                                   "reason": "bad json"})
                 return
