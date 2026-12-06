@@ -103,23 +103,9 @@ def _registration(registration, repo_id, pr):
     (AttributeError, sqlite InterfaceError) or store a coerced
     author no ACK could ever match, losing the red on both lanes.
     It now logs and resolves to unregistered: the incident is
-    still recorded."""
-    if registration is None:
-        return None, None
-    if hasattr(registration, "lookup"):
-        return registration.lookup(repo_id, pr)
-    if callable(registration):
-        found = registration(repo_id, pr)
-    else:
-        found = registration.get((repo_id, pr))
-    if not found:
-        return None, None
-    try:
-        return registration_mod.clean_entry(
-            found, "registration for %s:%s" % (repo_id, pr))
-    except ValueError as exc:
-        log.error("%s; treating the PR as unregistered", exc)
-        return None, None
+    still recorded. The logic lives in registration.resolve,
+    shared with the engine's delivery-time re-resolution (M4)."""
+    return registration_mod.resolve(registration, repo_id, pr)
 
 
 def validate_event(event):

@@ -63,6 +63,31 @@ def clean_entry(found, where="registration"):
     return author, chat
 
 
+def resolve(registration, repo_id, pr):
+    """Resolve (author, target_chat) through any registration
+    shape: a RegistrationSource, a callable, or a plain mapping.
+    Unknown stays (None, None). A malformed raw result is logged
+    and treated as unregistered (fix M3) - it never raises into
+    ingest, tick or ACK intake. Used at incident creation AND at
+    delivery time (fix M4 re-resolution)."""
+    if registration is None:
+        return None, None
+    if hasattr(registration, "lookup"):
+        return registration.lookup(repo_id, pr)
+    if callable(registration):
+        found = registration(repo_id, pr)
+    else:
+        found = registration.get((repo_id, pr))
+    if not found:
+        return None, None
+    try:
+        return clean_entry(
+            found, "registration for %s:%s" % (repo_id, pr))
+    except ValueError as exc:
+        log.error("%s; treating the PR as unregistered", exc)
+        return None, None
+
+
 class RegistrationSource:
     """Interface: lookup(repo_id, pr) -> (author, target_chat).
 

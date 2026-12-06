@@ -720,7 +720,7 @@ def main():
         # file fails loud at startup, never a silent degrade.
         print("WARNING: %s; incidents will be recorded but"
               " UNDELIVERABLE until it is fixed" % problem())
-    eng = engine_mod.Engine(store)
+    eng = engine_mod.Engine(store, registration=registration)
     outbox = args.bridge_outbox or str(
         Path(args.db).parent / "bridge-outbox.jsonl")
     while True:
@@ -738,7 +738,7 @@ def main():
             # then the escalation tick, every cycle.
             try:
                 summary["intake"] = engine_mod.consume_bridge_outbox(
-                    store, outbox)
+                    store, outbox, registration)
             except Exception:
                 log.exception("bridge intake failed, continuing")
                 summary["intake"] = {"acks": 0, "receipts": 0}

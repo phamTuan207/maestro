@@ -162,6 +162,9 @@ CREATE INDEX IF NOT EXISTS idx_incidents_due ON incidents (next_action_due);
 _EDITABLE = {
     "sent_at", "owner_ack_at", "takeover_at", "green_at", "status",
     "stage", "next_action_due", "superseded_by", "conclusion",
+    # Fix M4 (round 3): registration re-resolves at delivery time,
+    # so author/target_chat must be updatable after insert.
+    "author", "target_chat",
 }
 
 

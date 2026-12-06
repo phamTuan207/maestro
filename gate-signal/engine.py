@@ -54,10 +54,12 @@ import fcntl
 import json
 import logging
 import os
+import sys
 import time
 from datetime import timedelta
 from pathlib import Path
 
+import registration as registration_mod
 import store as store_mod
 
 log = logging.getLogger("gate-signal.engine")
@@ -141,7 +143,32 @@ def _sender_verified(value):
                              and value.strip().lower() == "true")
 
 
-def _apply_outbox_entry(store, entry):
+def _reresolve_registration(store, registration, iid):
+    """Fix M4 (round 3): re-resolve one incident's registration
+    against the current source and persist any change. Shared by
+    ACK intake (below) and Engine tick: a late-appearing
+    registration heals the incident, and a reassignment revokes
+    the former author's ACK power, because record_ack compares
+    against the refreshed row."""
+    if registration is None:
+        return
+    inc = store.get_incident(iid)
+    if inc is None or inc["status"] not in ("open", "acked"):
+        return
+    try:
+        author, chat = registration_mod.resolve(
+            registration, inc["repo_id"], inc["pr_number"])
+    except Exception:
+        log.exception("registration re-resolution failed for %s;"
+                      " keeping the stored values", iid)
+        return
+    if (author, chat) != (inc["author"], inc["target_chat"]):
+        log.info("registration for %s changed: %r/%r -> %r/%r",
+                 iid, inc["author"], inc["target_chat"], author, chat)
+        store.update_incident(iid, author=author, target_chat=chat)
+
+
+def _apply_outbox_entry(store, entry, registration=None):
     """Validate and apply one bridge outbox entry (fix RB3).
     Returns "ack", "receipt", or None when the entry is skipped."""
     if not isinstance(entry, dict):
@@ -154,6 +181,9 @@ def _apply_outbox_entry(store, entry):
         return None
     kind = entry.get("type")
     if kind == "ack":
+        # Fix M4: the ACK is judged against the CURRENT
+        # registration, not the one pinned at insert.
+        _reresolve_registration(store, registration, iid)
         text = entry.get("text")
         if not isinstance(text, str):
             log.warning("bridge outbox: ack for %s has non-string"
@@ -210,7 +240,7 @@ def _outbox_offset(store, raw, inode):
     return 0
 
 
-def consume_bridge_outbox(store, path):
+def consume_bridge_outbox(store, path, registration=None):
     """Bridge intake (fix M7): read new lines of the bridge outbox
     JSONL and apply them - ACK entries go through the five-condition
     rule in Store.record_ack, receipt entries record that the bridge
@@ -252,7 +282,7 @@ def consume_bridge_outbox(store, path):
             log.warning("bridge outbox: skipping non-JSON line")
             continue
         try:
-            applied = _apply_outbox_entry(store, entry)
+            applied = _apply_outbox_entry(store, entry, registration)
         except Exception:
             log.exception("bridge outbox: entry failed, skipping")
             continue
@@ -265,18 +295,34 @@ def consume_bridge_outbox(store, path):
     return result
 
 
+def _clean_chat(value):
+    """Fix M5 (round 3): a blank chat target (empty or whitespace
+    only, e.g. a set-but-empty env var) is unset, never a
+    deliverable target - the old None-only check let "" through,
+    producing a false sent_at for a message sent nowhere."""
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
 class Engine:
     def __init__(self, store, sender=None, coordinator_chat=None,
-                 oncall_chat=None):
+                 oncall_chat=None, registration=None):
         self.store = store
         self.sender = sender if sender is not None \
             else outbox_sender(store.path)
+        # Fix M4 (round 3): when a registration source is wired in,
+        # tick re-resolves each due incident's author/target_chat
+        # at delivery time (ruling 2026-12-06).
+        self.registration = registration
         # Fix M15: escalation actions carry a coordinator/on-call
         # target, never just the author's chat.
-        self.coordinator_chat = coordinator_chat or os.environ.get(
-            "GATE_SIGNAL_COORDINATOR_CHAT")
-        self.oncall_chat = oncall_chat or os.environ.get(
-            "GATE_SIGNAL_ONCALL_CHAT") or self.coordinator_chat
+        self.coordinator_chat = _clean_chat(
+            coordinator_chat or os.environ.get(
+                "GATE_SIGNAL_COORDINATOR_CHAT"))
+        self.oncall_chat = _clean_chat(
+            oncall_chat or os.environ.get(
+                "GATE_SIGNAL_ONCALL_CHAT")) or self.coordinator_chat
         if self.coordinator_chat is None:
             # Fix M-F (round 2): fail loud - with no coordinator (or
             # on-call) chat configured, escalation stages are
@@ -288,7 +334,7 @@ class Engine:
 
     def _target(self, inc, stage):
         if stage in ("send", "resend", "remind"):
-            return inc["target_chat"]
+            return _clean_chat(inc["target_chat"])
         if stage == "escalate":
             return self.coordinator_chat
         return self.oncall_chat
@@ -301,6 +347,10 @@ class Engine:
             # Fix B9: per-incident isolation — one poisoned row must
             # never abort the tick and starve every other incident.
             try:
+                _reresolve_registration(self.store,
+                                        self.registration,
+                                        inc["id"])
+                inc = self.store.get_incident(inc["id"]) or inc
                 actions.extend(self._run_due(inc, now))
             except Exception:
                 log.exception("tick: incident %s failed, continuing",
@@ -342,9 +392,10 @@ class Engine:
             "check": inc["check_name"], "at": now,
             "message": message,
         }
-        if inc["target_chat"] is None:
+        if _clean_chat(inc["target_chat"]) is None:
             # Undeliverable (B2 ruling): no chat to notify; the
             # notice is recorded as such, never sent nowhere.
+            # (Fix M5: a blank stored chat is no chat.)
             log.warning("notice %s for %s undeliverable: no"
                         " target chat", row["kind"], inc["id"])
             self.store.mark_notice_emitted(row["id"],
@@ -381,7 +432,7 @@ class Engine:
                 "message": stage_message(inc, stage),
             }
             due_key = "due:" + inc["next_action_due"]
-            if action["target_chat"] is None:
+            if _clean_chat(action["target_chat"]) is None:
                 # Undeliverable (coordinator B2 ruling, round 2):
                 # the incident is recorded but has no author/chat
                 # (or the stage's escalation chat is unset). Never
@@ -505,13 +556,26 @@ def main():
         print("another gate-signal driver holds %s.lock; exiting"
               % args.db)
         return 3
-    eng = Engine(store)
+    registration = registration_mod.default_registration()
+    if isinstance(registration,
+                  registration_mod.NullRegistrationSource):
+        print("WARNING: no registration source configured (env"
+              " GATE_SIGNAL_REGISTRATION_FILE); incidents will be"
+              " recorded but UNDELIVERABLE (fix RB2)",
+              file=sys.stderr)
+    problem = getattr(registration, "startup_problem", None)
+    if problem is not None and problem():
+        print("WARNING: %s; incidents will be recorded but"
+              " UNDELIVERABLE until it is fixed" % problem(),
+              file=sys.stderr)
+    eng = Engine(store, registration=registration)
     outbox = args.bridge_outbox or str(
         Path(args.db).parent / "bridge-outbox.jsonl")
     while True:
         # Fix M-B: one bad cycle step never kills the driver.
         try:
-            intake = consume_bridge_outbox(store, outbox)
+            intake = consume_bridge_outbox(store, outbox,
+                                           registration)
             actions = eng.tick()
             print(json.dumps({"intake": intake,
                               "actions": len(actions)}))
