@@ -3187,6 +3187,89 @@ class GateSignalTest(unittest.TestCase):
         self.assertIsNone(inc["sent_at"])
         self.assertEqual(inc["next_action_due"], T0)
 
+    def test_minor_repair_anchors_remind_and_backup(self):
+        # Round-4 minor: the legacy repair recomputed EVERY
+        # stage's unparseable due as detected_at + offset - but
+        # the remind offset runs from owner_ack_at and backup
+        # repeats from its last firing, so a repaired remind
+        # could fire before its ACK existed and a repaired
+        # backup landed in the distant past. Remind now anchors
+        # to the (normalized) owner_ack_at + 600; backup to one
+        # interval after the repair itself.
+        st = self.make_store()
+        result = ingest_payload(st, check_run_payload())
+        iid = result["incident"]["id"]
+        st.conn.execute(
+            "UPDATE incidents SET status = 'acked',"
+            " stage = 'remind', owner_ack_at = ?,"
+            " next_action_due = 'whenever' WHERE id = ?",
+            (ts(1000), iid))
+        st.conn.commit()
+        st.close()
+        st2 = Store(st.path)
+        self.stores.append(st2)
+        inc = st2.get_incident(iid)
+        self.assertEqual(inc["next_action_due"], ts(1600))
+        st2.conn.execute(
+            "UPDATE incidents SET status = 'open',"
+            " stage = 'backup', next_action_due = 'whenever'"
+            " WHERE id = ?", (iid,))
+        st2.conn.commit()
+        st2.close()
+        before = store_mod.parse_ts(store_mod.now_ts())
+        st3 = Store(st.path)
+        self.stores.append(st3)
+        due = store_mod.parse_ts(
+            st3.get_incident(iid)["next_action_due"])
+        self.assertGreaterEqual((due - before).total_seconds(), 250)
+        self.assertLessEqual((due - before).total_seconds(), 360)
+
+    def test_minor_prune_orphans_and_investigations(self):
+        # Round-4 minors: prune_history kept ack/delivery rows
+        # whose incident_id names NO incident (the IN-subquery
+        # form), and never pruned investigations at all. Both
+        # are bounded now.
+        st = self.make_store()
+        st.conn.execute(
+            "INSERT INTO acks (incident_id, at, result)"
+            " VALUES ('gs-no-such-incident', ?, 'rejected')", (T0,))
+        st.conn.commit()
+        st.add_investigation(REPO_ID, T0, T0, T0, "old investigation")
+        st.add_investigation(REPO_ID, ts(999999), ts(999999),
+                             ts(999999), "fresh investigation")
+        deleted = st.prune_history(ts(4000))
+        self.assertGreaterEqual(deleted, 2)
+        remaining = st.conn.execute(
+            "SELECT COUNT(*) FROM acks").fetchone()[0]
+        self.assertEqual(remaining, 0)
+        investigations = st.list_investigations()
+        self.assertEqual(len(investigations), 1)
+        self.assertEqual(investigations[0]["reason"],
+                         "fresh investigation")
+
+    def test_minor_concurrent_first_open(self):
+        # Round-4 minor: Store.__init__ ran the schema and
+        # migration statements outside the journal-mode retry,
+        # so concurrent first-openers of a fresh DB could crash
+        # with "database is locked". All openers now land.
+        import threading
+        path = str(self.scratch / "fresh.db")
+        errors = []
+
+        def open_one():
+            try:
+                Store(path).close()
+            except Exception as exc:  # collected, asserted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=open_one)
+                   for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+
     def test_n5_takeover_requires_by_and_open_state(self):
         # Round-2 N5: record_takeover without an actor raises, and
         # on a closed incident it is a no-op.

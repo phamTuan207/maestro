@@ -196,10 +196,25 @@ class Store:
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.05)
-        self.conn.executescript(SCHEMA)
-        self.conn.commit()
-        self._migrate_attempt_unique()
-        self._repair_legacy_timestamps()
+        # Round-4 minor: the schema + migration statements run
+        # under the same bounded retry - they sat outside the
+        # journal-mode loop above, so two processes opening a
+        # fresh DB concurrently could still collide here with
+        # "database is locked" and crash the opener. Rollback
+        # between attempts so a half-applied migration does not
+        # poison the retry.
+        while True:
+            try:
+                self.conn.executescript(SCHEMA)
+                self.conn.commit()
+                self._migrate_attempt_unique()
+                self._repair_legacy_timestamps()
+                break
+            except sqlite3.OperationalError:
+                if time.monotonic() >= deadline:
+                    raise
+                self.conn.rollback()
+                time.sleep(0.05)
 
     def _migrate_attempt_unique(self):
         """Fix B10 migration: rebuild `incidents` when its UNIQUE
@@ -679,10 +694,30 @@ class Store:
                     and row["next_action_due"] is not None:
                 due = normalize_ts(row["next_action_due"])
                 if due is None:
-                    offset = self._STAGE_DUE_OFFSETS.get(
-                        row["stage"], 0)
-                    due = fmt_ts(parse_ts(detected)
-                                 + timedelta(seconds=offset))
+                    if row["stage"] == "remind":
+                        # Round-4 minor: the remind offset runs
+                        # from owner_ack_at (engine._advance),
+                        # not detected_at - the old anchor could
+                        # fire a remind before the ACK that
+                        # schedules it was even possible.
+                        ack_at = normalize_ts(row["owner_ack_at"]) \
+                            if row["owner_ack_at"] else None
+                        due = fmt_ts(parse_ts(ack_at or detected)
+                                     + timedelta(seconds=600))
+                    elif row["stage"] == "backup":
+                        # Round-4 minor: backup repeats every
+                        # 300s from its last firing; anchoring an
+                        # old row to detected_at + 300 lands the
+                        # due in the distant past (an immediate
+                        # backup storm at first tick). One
+                        # interval from the repair itself.
+                        due = fmt_ts(parse_ts(now_ts())
+                                     + timedelta(seconds=300))
+                    else:
+                        offset = self._STAGE_DUE_OFFSETS.get(
+                            row["stage"], 0)
+                        due = fmt_ts(parse_ts(detected)
+                                     + timedelta(seconds=offset))
                 elif row["status"] == "open" and red != detected \
                         and row["stage"] in (
                             "send", "resend", "escalate", "takeover"):
@@ -726,14 +761,26 @@ class Store:
         """Fix N12 (round 2): bound table growth. Deletes acks and
         deliveries older than before_ts that belong to incidents
         no longer open, plus rate_log rows older than before_ts.
-        Returns the number of rows deleted."""
+        Returns the number of rows deleted.
+
+        Round-4 minors: the acks/deliveries clause is NOT IN
+        (open/acked incidents) rather than IN (incidents NOT
+        open/acked) - the two differ for rows whose incident_id
+        names no incident at all (orphan acks from rejected or
+        pre-creation entries), which the old form kept forever;
+        and investigations older than before_ts are pruned too
+        (the table used to grow unboundedly)."""
         deleted = 0
         for table in ("acks", "deliveries"):
             cur = self.conn.execute(
-                "DELETE FROM %s WHERE at < ? AND incident_id IN"
-                " (SELECT id FROM incidents WHERE status NOT IN"
+                "DELETE FROM %s WHERE at < ? AND incident_id NOT IN"
+                " (SELECT id FROM incidents WHERE status IN"
                 " ('open', 'acked'))" % table, (before_ts,))
             deleted += cur.rowcount
+        cur = self.conn.execute(
+            "DELETE FROM investigations WHERE opened_at < ?",
+            (before_ts,))
+        deleted += cur.rowcount
         cur = self.conn.execute("DELETE FROM rate_log WHERE at < ?",
                                 (before_ts,))
         deleted += cur.rowcount
