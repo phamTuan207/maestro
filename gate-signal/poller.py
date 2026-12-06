@@ -36,8 +36,12 @@ count past 900 by a bounded amount: one in-flight PR batch (at
 most BATCH_PROJECTION charged requests, including the
 protection fetch and the single status fetch) plus, in stop
 mode, the open-red-only re-checks (fix M3: an already-open red
-is always re-checked, at most BATCH_PROJECTION per open PR per
-cycle). New work stops the moment the count reaches 900. In
+is always re-checked, at most 7 charged requests per open PR
+per cycle - 3 pages per list for check-runs and workflow
+runs, plus the single status fetch; the round-3 text claimed
+BATCH_PROJECTION here, which the unbounded list pagination
+made false - round-4 minor). New work stops the moment the
+count reaches 900. In
 stop mode the cycle degrades to open-red-only checking, never
 to total blindness. The hard stop also fires when the last seen
 X-RateLimit-Remaining drops below the fleet floor (5000 total
@@ -279,10 +283,15 @@ def required_contexts(store, client, repo, base, now,
     if raw is not None:
         try:
             entry = json.loads(raw)
-            if not isinstance(entry["contexts"], list):
+            if not isinstance(entry["contexts"], list) \
+                    or not all(isinstance(c, str)
+                               for c in entry["contexts"]):
                 # Fix N15 (round 2): a string "contexts" used to
                 # become a set of characters; treat as corrupt.
-                raise TypeError("contexts cache is not a list")
+                # Round-4 minor: non-string ENTRIES were accepted
+                # too and polluted every later comparison.
+                raise TypeError("contexts cache is not a list"
+                                " of strings")
             cached = set(entry["contexts"])
             age = (store_mod.parse_ts(now)
                    - store_mod.parse_ts(entry["at"])).total_seconds()
@@ -300,9 +309,15 @@ def required_contexts(store, client, repo, base, now,
         % (API, repo["full_name"], base))
     if status != 200 or not data:
         return cached
-    contexts = set(data.get("contexts") or [])
+    # Round-4 minor: only string contexts are kept - a non-string
+    # context from the payload was persisted into the cache and
+    # polluted every later requiredness comparison.
+    contexts = {c for c in (data.get("contexts") or [])
+                if isinstance(c, str)}
     for check in data.get("checks") or []:
-        if isinstance(check, dict) and check.get("context"):
+        if isinstance(check, dict) \
+                and isinstance(check.get("context"), str) \
+                and check["context"]:
             contexts.add(check["context"])
     store.set_cursor(key, json.dumps(
         {"at": now, "contexts": sorted(contexts)}))
@@ -333,7 +348,7 @@ def _next_link(headers):
 
 
 def _fetch_pages(store, client, url, list_key=None, use_etag=True,
-                 cap_exempt=False, now=None):
+                 cap_exempt=False, now=None, max_pages=None):
     """Fetch a (possibly paginated) list endpoint.
 
     Returns (ok, items, etags). items is None when the first page
@@ -346,6 +361,11 @@ def _fetch_pages(store, client, url, list_key=None, use_etag=True,
     spending past it, unless cap_exempt (stop-mode open-red
     re-checks, fix M3, whose bound is documented in the module
     docstring).
+
+    Round-4 minor: max_pages bounds the walk when given. A
+    truncated walk returns (True, items, {}) - the items fetched
+    are usable, but NO etags and no pages: cursor are produced,
+    so a partial list is never persisted as if it were whole.
     """
     items = []
     etags = {}
@@ -353,6 +373,10 @@ def _fetch_pages(store, client, url, list_key=None, use_etag=True,
     first = True
     pages = 0
     while current:
+        if max_pages is not None and pages >= max_pages:
+            log.warning("list fetch for %s truncated at %d pages"
+                        " by the caller bound", url, max_pages)
+            return True, items, {}
         if not cap_exempt and _cap_reached(store, now):
             log.warning("budget hard cap reached; list fetch"
                         " stopped at %s", current)
@@ -607,10 +631,15 @@ def _fetch_pr_events(store, client, repo, pr, cap_exempt=False,
     ok = True
     events = []
     pending = {}
+    # Round-4 minor: cap-exempt (stop-mode) fetches are bounded
+    # to 3 pages per list - they used to paginate without any
+    # bound, which made the module docstring's stop-mode bound
+    # false. Truncation yields usable items but no etags.
+    page_bound = 3 if cap_exempt else None
     good, crs, etags = _fetch_pages(
         store, client, "%s/repos/%s/commits/%s/check-runs?per_page=100"
         % (API, full, sha), "check_runs",
-        cap_exempt=cap_exempt, now=now)
+        cap_exempt=cap_exempt, now=now, max_pages=page_bound)
     pending.update(etags)
     if not good:
         ok = False
@@ -619,7 +648,7 @@ def _fetch_pr_events(store, client, repo, pr, cap_exempt=False,
     good, wrs, etags = _fetch_pages(
         store, client, "%s/repos/%s/actions/runs?head_sha=%s&per_page=100"
         % (API, full, sha), "workflow_runs",
-        cap_exempt=cap_exempt, now=now)
+        cap_exempt=cap_exempt, now=now, max_pages=page_bound)
     pending.update(etags)
     if not good:
         ok = False

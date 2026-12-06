@@ -2439,6 +2439,65 @@ class GateSignalTest(unittest.TestCase):
         self.assertIn("send", [a["kind"] for a in actions])
         self.assertEqual(eng.last_undeliverable, 0)
 
+    def test_minor_contexts_validated(self):
+        # Round-4 minor: required_contexts accepted non-string
+        # entries - in the cached list and in a fresh protection
+        # payload - and persisted them, polluting every later
+        # requiredness comparison. Only strings survive now,
+        # on both paths.
+        st = self.make_store()
+        key = "required:%s:main" % REPO_ID
+        st.set_cursor(key, json.dumps(
+            {"contexts": [42, "arch-guard"], "at": T0}))
+        protection_url = (
+            "%s/repos/%s/branches/main/protection/"
+            "required_status_checks" % (API, REPO))
+        routes = repo_routes([pr_obj(1372)])
+        routes[protection_url] = (200, {
+            "contexts": ["arch-guard", 7],
+            "checks": [{"context": "suite-arch-guard"},
+                       {"context": 9}]}, None)
+        client = FakeClient(routes)
+        contexts = poller.required_contexts(
+            st, client, {"id": REPO_ID, "full_name": REPO},
+            "main", T0)
+        self.assertEqual(contexts,
+                         {"arch-guard", "suite-arch-guard"})
+        persisted = json.loads(st.get_cursor(key))["contexts"]
+        self.assertTrue(all(isinstance(c, str)
+                            for c in persisted))
+
+    def test_minor_cap_exempt_pages_bounded(self):
+        # Round-4 minor: cap-exempt (stop-mode) list fetches
+        # paginated without any bound, falsifying the module
+        # docstring's stop-mode bound. _fetch_pages now takes
+        # max_pages; a truncated walk returns usable items but
+        # NO etags (a partial list is never persisted as whole).
+        st = self.make_store()
+        base_url = "%s/repos/%s/commits/%s/check-runs?per_page=100" \
+            % (API, REPO, SHA)
+        routes = {}
+        url = base_url
+        for page_no in range(1, 6):
+            nxt = base_url + "&page=%d" % (page_no + 1)
+            headers = {"Link": '<%s>; rel="next"' % nxt} \
+                if page_no < 5 else {}
+            routes[url] = (200, {"check_runs": [{"id": page_no}]},
+                           "etag-%d" % page_no, headers)
+            url = nxt
+        client = FakeClient(routes)
+        ok, items, etags = poller._fetch_pages(
+            st, client, base_url, "check_runs", cap_exempt=True,
+            max_pages=3)
+        self.assertTrue(ok)
+        self.assertEqual(len(items), 3)
+        self.assertEqual(etags, {})
+        self.assertEqual(len(client.fetched), 3)
+        ok, items, etags = poller._fetch_pages(
+            st, client, base_url, "check_runs", cap_exempt=True)
+        self.assertTrue(ok)
+        self.assertEqual(len(items), 5)
+
     def test_mi_corrupt_prs_cursor_degrades(self):
         # Round-2 M-I: a corrupt cached PR-list cursor used to crash
         # poll_cycle on every cycle. It now degrades: the stop-mode

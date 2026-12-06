@@ -98,14 +98,26 @@ on `<db>.lock`; the webhook receiver never ticks.
   the first page entirely older than the last poll, and is
   hard-capped at 10 pages per repo per cycle. (GitHub's
   `GET /pulls` has no `since` parameter; the round-2 `&since=`
-  was silently ignored.)
+  was silently ignored.) Every page passes the budget admission
+  gate and carries a per-page ETag, like every other list
+  (fix round 4). The `last_poll` cursor advances only when the
+  walk actually ran: never on a skipped or failed walk, and on
+  a walk truncated at the page cap only to the oldest
+  `updated_at` actually visited, so unvisited closed PRs are
+  re-walked instead of stranded behind the cursor.
 - Registration (ruling 2026-12-06): a configured registration
   file that is missing or malformed fails loud at startup and
   per entry - one malformed entry loses only its own PR's
   registration. Registration re-resolves at delivery time, so a
   late registration heals an open incident and a reassignment
   revokes the former author's ACK power. A blank chat target is
-  undeliverable.
+  undeliverable. Caveat: the registration source is chosen once
+  at process start - a driver started with NO registration file
+  configured (the null source) keeps using the null source even
+  if the file appears later; restart the driver to pick it up.
+  (A configured file that is deleted or corrupted behaves the
+  opposite way on purpose: its registrations revoke at the next
+  lookup until the file loads cleanly again.)
 - A cycle that cannot finish in 10 minutes opens an investigation
   row with the missing hour range.
 - Send semantics (fix M-G, round 2): a delivery row records a
