@@ -163,7 +163,12 @@ receiver never ticks.
   on every consume pass. It is accepted only once both ACK
   gate halves hold (`sent_at` stamped AND a receipt on
   file), and expires uncounted at ladder completion or past
-  the bound.
+  the bound. Timing is judged against the delivery the ACK
+  answered (round-9 RT9-1): the bar is the earlier of the
+  `sent_at` stamp and the earliest attested receipt time,
+  because in this window the stamp is written by the retry
+  tick, wall-clock after a genuine ACK that answered the
+  original send - an ACK predating BOTH is still rejected.
 - A status green closes only its own provider's incidents
   (fix RB4); the bridge outbox is consumed entry-by-entry under a
   byte cursor, so one malformed line can no longer brick the

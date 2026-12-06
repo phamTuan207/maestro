@@ -1592,6 +1592,75 @@ class GateSignalTest(unittest.TestCase):
                                  "acks_rejected": 0})
         self.assertEqual(st.get_incident(iid)["status"], "acked")
 
+    def test_rt91_pending_ack_rejudged_at_production_timing(self):
+        # Round-9 RT9-1 (MAJOR): the RT8-1 pin above ticks the
+        # retry at T0, so sent_at lands BEFORE the ACK's
+        # msg_ts and the re-judge passes. A real driver ticks
+        # with wall-clock now: the retry re-sends and stamps
+        # sent_at AFTER any genuine ACK that answered the
+        # original send. Round 8's re-judge compared the
+        # pending ACK against that retry stamp and finally
+        # rejected it - the incident attested and stayed open
+        # forever, RT8-1's exact consequence one clock later.
+        # The re-judge now times the ACK against the delivery
+        # it answered: the attested receipt (ts(5)) proves the
+        # original delivery predates the ACK (ts(42)), so the
+        # ACK is accepted even though the retry stamped
+        # sent_at at ts(120). Negative control in the same
+        # shape: an ACK stamped ts(3), BEFORE the attested
+        # delivery, is still finally rejected at the re-judge
+        # and counted exactly once - the gate did not weaken.
+        st = self.make_store()
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 REGISTRATION, now=T0)
+        iid = result["incident"]["id"]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": iid,
+             "at": ts(5)}) + "\n" + json.dumps(
+            {"type": "ack", "incident_id": iid,
+             "text": "ACK " + iid, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(3)}) + "\n" + json.dumps(
+            {"type": "ack", "incident_id": iid,
+             "text": "ACK " + iid, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)}) + "\n", encoding="utf-8")
+        first = engine_mod.consume_bridge_outbox(st, outbox)
+        # Pass 1 (pre-retry): the receipt and both ACKs pend;
+        # nothing is counted.
+        self.assertEqual(first, {"acks": 0, "receipts": 0,
+                                 "acks_rejected": 0})
+        self.assertEqual(len(st.list_pending_receipts()), 1)
+        self.assertEqual(len(st.list_pending_acks()), 2)
+        self.assertIsNone(st.get_incident(iid)["sent_at"])
+        # The retry tick runs at wall-clock ts(120) - AFTER
+        # both ACKs' msg_ts - and stamps sent_at then. (The
+        # tick also catches up the resend/escalate stages that
+        # fell due in the interval; the stamp that matters is
+        # the first one, at the tick's own time.)
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        kinds = [a["kind"] for a in eng.tick(ts(120))]
+        self.assertIn("send", kinds)
+        self.assertEqual(st.get_incident(iid)["sent_at"],
+                         ts(120))
+        # Pass 2: the receipt attests; the ts(3) ACK is
+        # finally rejected (it predates the attested
+        # delivery), the ts(42) ACK is accepted against the
+        # delivery it answered, and the incident closes.
+        second = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(second["receipts"], 1)
+        self.assertEqual(second["acks"], 1)
+        self.assertEqual(second["acks_rejected"], 1)
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
+        self.assertEqual(st.list_pending_acks(), [])
+        # Pass 3: nothing is re-judged or double-counted.
+        third = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(third, {"acks": 0, "receipts": 0,
+                                 "acks_rejected": 0})
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
+
     def test_s2r81_pending_receipt_attests_before_completion(self):
         # Round-8 S2-R8-1 (MINOR): _attest_pending_receipts
         # checked ladder completion BEFORE attestation, so a

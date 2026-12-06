@@ -530,6 +530,14 @@ def _rejudge_pending_acks(store, result, registration=None):
     discipline as pending receipts. It is never accepted
     before both gate halves hold: the re-judge is a plain
     record_ack, which enforces sent_at AND the receipt.
+
+    Round-9 RT9-1: record_ack times the ACK against the
+    delivery it answered (the earlier of the sent_at stamp
+    and the earliest attested receipt time), so a pending
+    ACK whose msg_ts predates the RETRY's stamp but follows
+    the attested original delivery is accepted here; round
+    8's re-judge compared it against the retry's stamp
+    alone and finally rejected it under production timing.
     """
     for row in store.list_pending_acks():
         iid = row["incident_id"]

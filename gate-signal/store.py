@@ -827,8 +827,33 @@ class Store:
         msg_ts = normalize_ts(msg_ts)
         sent_dt = _parse_iso(inc["sent_at"]) if inc["sent_at"] \
             else None
-        if sent_dt is None or msg_ts is None \
-                or parse_ts(msg_ts) < sent_dt:
+        # Round-9 RT9-1: the timing comparison is against the
+        # delivery the ACK answered, not the sent_at stamp
+        # alone. In the send-then-crash window the stamp is
+        # written by the RETRY tick, wall-clock after any
+        # genuine ACK that answered the original send; round
+        # 8's pending-ACK re-judge compared the ACK against
+        # that later stamp and finally rejected it, so the
+        # incident stayed open forever. An attested receipt's
+        # own timestamp is when the bridge saw the delivery
+        # the ACK answered, so the bar is the EARLIER of the
+        # stamp and the earliest attested receipt time. The
+        # gate does not weaken: acceptance still requires an
+        # attested delivery at or before the ACK (the stamp,
+        # or a receipt attesting one) AND a receipt on file
+        # (checked below) - an ACK predating BOTH is still
+        # rejected, and a receipt row exists only against a
+        # real delivery row (round-6 N2 intake), so no
+        # unattested timestamp can lower the bar.
+        bar_dt = sent_dt
+        receipt_at = self.delivery_time_any(iid, "receipt")
+        if receipt_at is not None:
+            receipt_dt = _parse_iso(receipt_at)
+            if receipt_dt is not None and (
+                    bar_dt is None or receipt_dt < bar_dt):
+                bar_dt = receipt_dt
+        if bar_dt is None or msg_ts is None \
+                or parse_ts(msg_ts) < bar_dt:
             return done("invalid", "ack not after sent_at")
         # Coordinator ACK gate call (2026-12-06): the any-stage
         # sent_at stamp stands, but the gate must not weaken -
