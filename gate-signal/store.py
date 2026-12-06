@@ -6,6 +6,7 @@ rule and durable escalation state from the G1.1 agreement draft
 (sections 1, 3, 4 and 5 of gate-signal-incident-ack-draft.md).
 """
 
+import fcntl
 import hashlib
 import re
 import sqlite3
@@ -185,6 +186,50 @@ CREATE TABLE IF NOT EXISTS rate_log (
 CREATE INDEX IF NOT EXISTS idx_rate_log_at ON rate_log (at);
 CREATE INDEX IF NOT EXISTS idx_incidents_due ON incidents (next_action_due);
 """
+
+class _DriverLock:
+    """Composite handle returned by acquire_driver_lock:
+    closing it releases every flock it holds."""
+
+    def __init__(self, handles):
+        self._handles = handles
+
+    def close(self):
+        for handle in self._handles:
+            try:
+                handle.close()
+            except Exception:
+                pass
+
+
+def acquire_driver_lock(db_path):
+    """Take the single-driver lock for a store (fix M-C,
+    round 2), or return None when another driver holds it.
+
+    Round-6 m23: the lock used to be only the <db>.lock
+    sidecar file, keyed by PATH - the same database reached
+    through a different path (a hardlink, a bind mount) has a
+    different sidecar, so two drivers could tick one store.
+    The lock now ALSO flocks the database file itself, which
+    is keyed by device/inode: every alias of the same file
+    contends on the same lock. The sidecar flock is kept
+    first (it also preserves the refusal-before-any-DB-file
+    behavior: a locked-out driver creates nothing)."""
+    lock_handle = open(db_path + ".lock", "a+")
+    try:
+        fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_handle.close()
+        return None
+    db_handle = open(db_path, "a+")
+    try:
+        fcntl.flock(db_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        db_handle.close()
+        lock_handle.close()
+        return None
+    return _DriverLock([lock_handle, db_handle])
+
 
 _EDITABLE = {
     "sent_at", "owner_ack_at", "takeover_at", "green_at", "status",

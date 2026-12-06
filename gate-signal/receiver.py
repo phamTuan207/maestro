@@ -511,19 +511,33 @@ def make_handler(store, required_checks=None, registration=None,
                     + DRAIN_TIMEOUT_SECONDS
                 parts = []
                 remaining = length
-                while remaining > 0:
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        raise TimeoutError(
-                            "webhook body read exceeded the"
-                            " %ss bound" % DRAIN_TIMEOUT_SECONDS)
-                    self.connection.settimeout(left)
-                    chunk = self.rfile.read1(
-                        min(65536, remaining))
-                    if not chunk:
-                        break
-                    parts.append(chunk)
-                    remaining -= len(chunk)
+                try:
+                    while remaining > 0:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            raise TimeoutError(
+                                "webhook body read exceeded the"
+                                " %ss bound"
+                                % DRAIN_TIMEOUT_SECONDS)
+                        self.connection.settimeout(left)
+                        chunk = self.rfile.read1(
+                            min(65536, remaining))
+                        if not chunk:
+                            break
+                        parts.append(chunk)
+                        remaining -= len(chunk)
+                except (TimeoutError, OSError):
+                    # Round-6 n8: a body that misses the total
+                    # deadline drops the connection - that part
+                    # was already the intent, but the TimeoutError
+                    # propagated uncaught out of do_POST, so the
+                    # drop was logged as a handler traceback by
+                    # the server, not as this clean warning.
+                    log.warning("webhook body read for %s did"
+                                " not complete within the %ss"
+                                " bound; dropping the connection",
+                                self.path, DRAIN_TIMEOUT_SECONDS)
+                    return
                 body = b"".join(parts)
             # Fix B5: authenticate before any parsing or ingest. No
             # secret configured means fail closed: refuse every
@@ -581,6 +595,17 @@ def make_handler(store, required_checks=None, registration=None,
                                "incident_id": (result.get("incident") or {}
                                                ).get("id")})
         def _reply(self, code, obj):
+            # Round-6 n8: the body reads leave the deadline
+            # socket timeout set on the connection; a body that
+            # completed just inside its deadline could then
+            # lose its reply when the leftover timeout fired
+            # mid-write (the incident was committed, GitHub
+            # retried, ingest deduped - a wasted redelivery).
+            # The reply gets a fresh full timeout of its own.
+            try:
+                self.connection.settimeout(DRAIN_TIMEOUT_SECONDS)
+            except OSError:
+                pass
             data = json.dumps(obj).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")

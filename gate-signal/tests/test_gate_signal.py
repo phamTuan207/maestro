@@ -1332,6 +1332,52 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(inc["sent_at"], T0)
         self.assertEqual(inc["stage"], "resend")
 
+    def test_m23_driver_lock_follows_db_inode(self):
+        # Round-6 m23 (MINOR, round-5 PARTIAL): the driver
+        # lock was only the <db>.lock sidecar, keyed by path -
+        # the same DB reached through a hardlink alias has a
+        # different sidecar, so two drivers could tick one
+        # store. acquire_driver_lock also flocks the DB file
+        # itself (device/inode-keyed): an alias contends.
+        db = self.scratch / "inode-lock.db"
+        alias = self.scratch / "inode-lock-alias.db"
+        first = store_mod.acquire_driver_lock(str(db))
+        self.assertIsNotNone(first)
+        os.link(str(db), str(alias))
+        second = store_mod.acquire_driver_lock(str(alias))
+        self.assertIsNone(second)
+        first.close()
+        third = store_mod.acquire_driver_lock(str(alias))
+        self.assertIsNotNone(third)
+        third.close()
+
+    def test_n4_engine_failure_summary_undeliverable_unknown(self):
+        # Round-6 n4 (MINOR): engine.main's tick-failure
+        # summary printed the PREVIOUS tick's
+        # last_undeliverable as current (poller.main reported
+        # None for the same case since round 5; the engine
+        # side was missed). It reports None (unknown) now.
+        import contextlib
+        import io
+        st = self.make_store()
+        receiver.ingest(st, make_event(), REQUIRED, REGISTRATION,
+                        now=T0)
+        argv = ["engine.py", "--db", str(st.path), "--once",
+                "--bridge-outbox",
+                str(self.scratch / "bridge-outbox.jsonl")]
+        buf = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(engine_mod.Engine, "tick",
+                                  side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stdout(buf):
+            rc = engine_mod.main()
+        self.assertEqual(rc, 1)
+        summary = json.loads(
+            [ln for ln in buf.getvalue().splitlines()
+             if ln.strip()][-1])
+        self.assertTrue(summary["tick_error"])
+        self.assertIsNone(summary["undeliverable"])
+
     def test_mg_engine_main_prints_failure_summary(self):
         # Round-5 M-G (MAJOR): engine.main printed NOTHING when
         # the tick raised - the one run a supervisor inspects
@@ -2235,7 +2281,13 @@ class GateSignalTest(unittest.TestCase):
         # (and _load) and crash the caller. It is a loud
         # problem string / undeliverable lookup now.
         reg_file = self.scratch / "registration.json"
-        reg_file.write_text("[" * 5000 + "]" * 5000,
+        # Round-6 n7 (fixture change, named): the depth-5000
+        # fixture parses as a list on Python 3.12, so the test
+        # never exercised the RecursionError branch there;
+        # depth 20000 raises it for real (the code handles it
+        # correctly, verified by the round-6 council at this
+        # depth).
+        reg_file.write_text("[" * 20000 + "]" * 20000,
                             encoding="utf-8")
         source = registration_mod.JsonFileRegistrationSource(
             reg_file)

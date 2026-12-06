@@ -45,7 +45,8 @@ git. With no secret configured the handler refuses every delivery
 contexts the poller persists per repo (fix M-J); with neither
 available it starts loudly and creates zero incidents.
 
-Poller / driver (takes an flock on `<db>.lock`; a second instance
+Poller / driver (takes the driver lock: an flock on `<db>.lock`
+plus an inode-keyed flock on the DB file itself; a second instance
 refuses to start):
 
 ```
@@ -78,7 +79,8 @@ with an `undeliverable` delivery detail.
 
 Driver mutual exclusion (fix M-C): exactly one ticking driver may
 run — `poller.py` and standalone `engine.py` take the same flock
-on `<db>.lock`; the webhook receiver never ticks.
+on the DB file (see store.acquire_driver_lock); the webhook
+receiver never ticks.
 
 ## Rules baked in
 

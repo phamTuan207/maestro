@@ -53,7 +53,9 @@ X-RateLimit-Remaining drops below the fleet floor (5000 total
 minus the 4500 fleet envelope). Per-cycle request and charged
 counts are persisted in the cursor.
 
-Single-writer discipline: main() takes an flock on <db>.lock, and
+Single-writer discipline: main() takes the driver lock (flock on
+<db>.lock plus an inode-keyed flock on the DB file itself, fix
+round-6 m23), and
 the store runs WAL with a busy timeout. After each cycle the driver
 consumes the bridge outbox (ACKs and delivery receipts) and runs
 Engine.tick, so the escalation clock has a production caller
@@ -1187,16 +1189,17 @@ def main():
         os.makedirs(_db_dir, exist_ok=True)
     # Fix M5: single-writer discipline — one poller/driver process
     # owns the store file; a second one refuses to start.
-    lock_handle = open(args.db + ".lock", "a+")
-    try:
-        fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    # Round-6 m23: the lock is store.acquire_driver_lock -
+    # sidecar flock plus an inode-keyed flock on the DB file
+    # itself, so a hardlink/bind-mount alias cannot run a
+    # second driver on the same store.
+    lock_handle = store_mod.acquire_driver_lock(args.db)
+    if lock_handle is None:
         # Round-4 minors: diagnostics go to stderr (as in
-        # engine.main), the lock handle is closed, and the exit
-        # code matches engine.main's lock refusal (3).
+        # engine.main) and the exit code matches engine.main's
+        # lock refusal (3).
         print("another gate-signal poller holds %s.lock; exiting"
               % args.db, file=sys.stderr)
-        lock_handle.close()
         return 3
     try:
         store = store_mod.Store(args.db)

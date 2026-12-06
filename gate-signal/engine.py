@@ -48,7 +48,8 @@ store; momo's bridge plugs in later by replacing the callable. This
 build sends nothing to any chat.
 
 Single writer (fix M-C, round 2): the standalone driver takes the
-same <db>.lock flock as poller.main and refuses to start while
+same driver lock as poller.main (sidecar + inode-keyed DB flock,
+fix round-6 m23) and refuses to start while
 another driver holds it, so exactly one process ever ticks a given
 store; that is what closes the check-then-record double-send
 window between two drivers. (The webhook lane never ticks; it only
@@ -961,16 +962,17 @@ def main():
     # to create the DB file anyway (rc 3 with side effects) and a
     # takeover recorded under a running driver (rc 0), leaving the
     # M-C double-action window open on this path.
-    lock_handle = open(args.db + ".lock", "a+")
-    try:
-        fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    # Round-6 m23: the lock is store.acquire_driver_lock -
+    # sidecar flock plus an inode-keyed flock on the DB file
+    # itself, so a hardlink/bind-mount alias cannot run a
+    # second driver on the same store.
+    lock_handle = store_mod.acquire_driver_lock(args.db)
+    if lock_handle is None:
         # Round-5 minor: diagnostics go to stderr (poller.main
         # already did); on stdout the refusal line corrupted
         # the JSON summary stream a supervisor parses.
         print("another gate-signal driver holds %s.lock; exiting"
               % args.db, file=sys.stderr)
-        lock_handle.close()
         return 3
     try:
         store = store_mod.Store(args.db)
@@ -1030,10 +1032,14 @@ def main():
             # the one run a supervisor inspects had no
             # machine-readable record (poller.main prints a
             # failure summary since round 4). Mirror it.
+            # Round-6 n4: the failure summary reports
+            # undeliverable as None (unknown) - the old text
+            # printed the PREVIOUS tick's count as if current;
+            # poller.main already did this, the engine side of
+            # the same defect was missed in round 5.
             log.exception("escalation tick failed, continuing")
             print(json.dumps({"intake": intake, "actions": 0,
-                              "undeliverable":
-                                  eng.last_undeliverable,
+                              "undeliverable": None,
                               "tick_error": True}))
             failed = True
         if args.once:
