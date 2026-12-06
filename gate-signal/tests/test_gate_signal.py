@@ -1132,29 +1132,75 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(st.get_cursor("pr_sha:%s:2002" % REPO_ID), SHA)
 
     def test_mh_closed_walk_bounded(self):
-        # Round-2 M-H: the closed-PR walk used to reconcile every
-        # closed PR on the first cycle (3 requests each, unbounded).
-        # Now a first cycle reconciles a closed PR only when it has
-        # an open incident, and later cycles bound the fetch with
-        # since=last_poll and reconcile only newer closes.
+        # Round-3 M-H (coordinator ruling): REPLACES the round-2
+        # test, which routed on the exact "&since=" URL - GitHub's
+        # GET /pulls has no since parameter and silently ignores
+        # it, so the old test verified intent, not the API. The
+        # real bound: the closed list is sorted updated-desc; the
+        # walk stops after the first page that is entirely older
+        # than the last_poll cursor and never fetches past it.
+        # First cycle (no cursor): a closed PR reconciles only
+        # when it carries an open incident.
         st = self.make_store()
         closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
                       "&direction=desc&per_page=100" % (API, REPO))
-        closed1 = {"number": 3001, "head": {"sha": SHA},
-                   "base": {"ref": "main"}, "updated_at": T0}
+        page2 = closed_url + "&page=2"
+        page3 = closed_url + "&page=3"
+
+        def closed_pr(number, updated):
+            return {"number": number, "head": {"sha": SHA},
+                    "base": {"ref": "main"}, "updated_at": updated}
+
         routes = repo_routes([pr_obj(1372)])
-        routes[closed_url] = (200, [closed1], None)
+        routes[closed_url] = (200, [closed_pr(3001, T0)], None)
         client = FakeClient(routes)
         repos = [{"id": REPO_ID, "full_name": REPO}]
         poller.poll_cycle(st, client, repos, T0, REGISTRATION)
         self.assertIsNone(st.get_cursor("pr_sha:%s:3001" % REPO_ID))
-        closed2 = dict(closed1, updated_at=ts(200))
-        routes[closed_url + "&since=" + T0] = (200, [closed2], None)
+        # Second cycle: last_poll is T0. Page 1 mixes newer items;
+        # page 2 is entirely older than T0, so page 3 (which the
+        # Link header offers) is never fetched.
+        routes[closed_url] = (
+            200, [closed_pr(3002, ts(200)), closed_pr(3003, ts(100))],
+            None, {"Link": '<%s>; rel="next"' % page2})
+        routes[page2] = (200, [closed_pr(3004, ts(-1000))], None,
+                         {"Link": '<%s>; rel="next"' % page3})
+        routes[page3] = (200, [closed_pr(3005, ts(-2000))], None)
         client.routes = routes
         client.fetched.clear()
         poller.poll_cycle(st, client, repos, ts(300), REGISTRATION)
-        self.assertIn(closed_url + "&since=" + T0, client.fetched)
-        self.assertEqual(st.get_cursor("pr_sha:%s:3001" % REPO_ID), SHA)
+        self.assertIn(page2, client.fetched)
+        self.assertNotIn(page3, client.fetched)
+        # The newer close reconciled; the older one did not.
+        self.assertEqual(st.get_cursor("pr_sha:%s:3002" % REPO_ID),
+                         SHA)
+        self.assertIsNone(st.get_cursor("pr_sha:%s:3004" % REPO_ID))
+
+    def test_mh_closed_walk_page_cap(self):
+        # Round-3 minor (first-cycle pages uncapped): with no
+        # cursor and an endless Link chain, the walk stops at the
+        # hard page cap instead of paging the whole history.
+        st = self.make_store()
+        closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
+                      "&direction=desc&per_page=100" % (API, REPO))
+        routes = repo_routes([pr_obj(1372)])
+        url = closed_url
+        for page_no in range(1, poller.CLOSED_MAX_PAGES + 3):
+            nxt = closed_url + "&page=%d" % (page_no + 1)
+            routes[url] = (200, [{"number": 4000 + page_no,
+                                  "head": {"sha": SHA},
+                                  "base": {"ref": "main"},
+                                  "updated_at": T0}], None,
+                           {"Link": '<%s>; rel="next"' % nxt})
+            url = nxt
+        client = FakeClient(routes)
+        poller.poll_cycle(st, client,
+                          [{"id": REPO_ID, "full_name": REPO}], T0,
+                          REGISTRATION)
+        closed_fetches = [u for u in client.fetched
+                          if "state=closed" in u]
+        self.assertEqual(len(closed_fetches),
+                         poller.CLOSED_MAX_PAGES)
 
     def test_mi_corrupt_prs_cursor_degrades(self):
         # Round-2 M-I: a corrupt cached PR-list cursor used to crash
