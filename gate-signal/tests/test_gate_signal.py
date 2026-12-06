@@ -1180,6 +1180,65 @@ class GateSignalTest(unittest.TestCase):
                                     REGISTRATION)
         self.assertEqual(result2["requests"], 3)
 
+    def test_s2b1_prs_cursor_non_dict_items(self):
+        # Round-3 S2-B1 (BLOCKING): a prs: cursor holding non-dict
+        # items ([1, 2]) passed the M-I list check, reached
+        # _process_pr, raised on pr["number"] - and the per-PR
+        # guard's own log line raised again on pr.get("number"),
+        # so every cycle died identically and intake + tick never
+        # ran. Malformed items are now dropped at the cursor read;
+        # the surviving views still reconcile.
+        st = self.make_store()
+        st.set_cursor("prs:%s" % REPO_ID, json.dumps([1, 2]))
+        st.set_cursor("ratelimit:remaining", "100")
+        st.set_cursor("ratelimit:remaining_at", T0)
+        client = FakeClient(repo_routes([pr_obj(1372)]))
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        summary = poller.poll_cycle(st, client, repos, T0,
+                                    REGISTRATION)
+        self.assertEqual(summary["budget"], "stop")
+        # Mixed cursor on the 304 fallback path: the bad items are
+        # dropped, the one valid view is still reconciled.
+        st2 = self.make_store("s2b1b")
+        view = {"number": 1372, "sha": SHA, "base": "main",
+                "updated_at": T0}
+        st2.set_cursor("prs:%s" % REPO_ID, json.dumps([1, view, "x"]))
+        pulls_url = ("%s/repos/%s/pulls?state=open&per_page=100"
+                     % (API, REPO))
+        st2.set_cursor("etag:" + pulls_url, "P1")
+        failure = {"id": 501, "context": "arch-guard",
+                   "state": "failure", "updated_at": T0,
+                   "target_url": "https://example.com/1"}
+        routes = repo_routes([pr_obj(1372)], statuses=[failure],
+                             pulls_etag="P1")
+        client2 = FakeClient(routes)
+        summary2 = poller.poll_cycle(st2, client2, repos, T0,
+                                     REGISTRATION)
+        self.assertEqual(summary2["created"], 1)
+        self.assertEqual(summary2["failed_prs"], 0)
+
+    def test_minor_list_level_exception_contained(self):
+        # Round-3 minor (fix item 1 residual): a pulls entry
+        # missing head/base used to KeyError out of the views
+        # comprehension, abort the cycle and leave last_poll
+        # unset, so every later cycle failed identically. The bad
+        # entry now loses only itself.
+        st = self.make_store()
+        routes = repo_routes([pr_obj(2002)])
+        pulls_url = ("%s/repos/%s/pulls?state=open&per_page=100"
+                     % (API, REPO))
+        routes[pulls_url] = (200, [{"number": 1372}, pr_obj(2002)],
+                             None)
+        client = FakeClient(routes)
+        summary = poller.poll_cycle(
+            st, client, [{"id": REPO_ID, "full_name": REPO}], T0,
+            REGISTRATION)
+        self.assertEqual(st.get_cursor("pr_sha:%s:2002" % REPO_ID),
+                         SHA)
+        self.assertIsNone(st.get_cursor("pr_sha:%s:1372" % REPO_ID))
+        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID), T0)
+        self.assertEqual(summary["failed_prs"], 0)
+
     def test_m2_multipage_list_skips_first_page_etag(self):
         # Round-2 residual (Seat 2 m2): a page-1 304 used to hide
         # changes on pages 2+ of a multi-page list. After a fetch

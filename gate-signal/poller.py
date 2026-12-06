@@ -339,6 +339,20 @@ def _fetch_pages(store, client, url, list_key=None, use_etag=True):
     return True, items, etags
 
 
+def _fetch_pages_safe(store, client, url, **kwargs):
+    """_fetch_pages under a guard (round-3 minor: list-level
+    exceptions - a client.get that raises, e.g. a JSON decode
+    error in the real client - used to abort the whole cycle,
+    leaving last_poll unset so the next cycle failed identically).
+    A failed list fetch degrades to the caller's fallback (the
+    persisted PR list), never to a dead cycle."""
+    try:
+        return _fetch_pages(store, client, url, **kwargs)
+    except Exception:
+        log.exception("list fetch failed for %s; degrading", url)
+        return False, None, {}
+
+
 def _persist_etags(store, etags, now=None):
     for url, etag in etags.items():
         store.set_cursor("etag:" + url, etag)
@@ -351,7 +365,16 @@ def _cached_views(store, repo_id):
     """Fix M-I (round 2): a corrupt cached PR-list cursor used to
     raise out of poll_cycle on every cycle until the DB was
     repaired by hand. A bad value now degrades to an empty view
-    list (the next full fetch repopulates it)."""
+    list (the next full fetch repopulates it).
+
+    Fix S2-B1 (round 3): item shape is validated too. A list of
+    non-dict items (e.g. [1, 2]) used to pass this check, reach
+    _process_pr, raise on pr["number"] - and the per-PR guard's
+    own log line raised again on pr.get("number"), so every cycle
+    died identically and intake + tick never ran: a total driver
+    stall until hand-edit. Non-dict entries (and dicts without an
+    integer number) are dropped with a warning; the surviving
+    views still reconcile."""
     raw = store.get_cursor("prs:%s" % repo_id)
     if not raw:
         return []
@@ -365,12 +388,40 @@ def _cached_views(store, repo_id):
         log.warning("non-list prs cursor for repo %s; ignoring",
                     repo_id)
         return []
-    return views
+    good = []
+    dropped = 0
+    for view in views:
+        if isinstance(view, dict) \
+                and isinstance(view.get("number"), int) \
+                and not isinstance(view.get("number"), bool):
+            good.append(view)
+        else:
+            dropped += 1
+    if dropped:
+        log.warning("prs cursor for repo %s: dropped %d malformed"
+                    " entr%s", repo_id, dropped,
+                    "y" if dropped == 1 else "ies")
+    return good
 
 
 def _pr_view(pr):
     return {"number": pr["number"], "sha": pr["head"]["sha"],
             "base": pr["base"]["ref"], "updated_at": pr.get("updated_at")}
+
+
+def _pr_views(prs):
+    """Convert raw pulls-list entries to views, skipping malformed
+    ones (round-3 minor: a list entry missing head/base used to
+    raise KeyError out of the comprehension, abort the whole
+    cycle and leave last_poll unset, so every later cycle failed
+    identically). One bad entry loses only itself."""
+    views = []
+    for pr in prs or []:
+        try:
+            views.append(_pr_view(pr))
+        except (KeyError, TypeError, AttributeError):
+            log.warning("skipping malformed pulls entry: %r", pr)
+    return views
 
 
 def _fetch_pr_events(store, client, repo, pr):
@@ -483,11 +534,11 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
             # to open-red-only checking over the persisted PR list.
             views = _cached_views(store, repo["id"])
         else:
-            ok, prs, pulls_etags = _fetch_pages(
+            ok, prs, pulls_etags = _fetch_pages_safe(
                 store, client, "%s/repos/%s/pulls?state=open&per_page=100"
                 % (API, full))
             if ok and prs is not None:
-                views = [_pr_view(pr) for pr in prs]
+                views = _pr_views(prs)
                 store.set_cursor("prs:%s" % repo["id"], json.dumps(views))
             else:
                 # Fix B1: a 304 (or a failed list fetch) never skips
@@ -498,12 +549,12 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                     # persisted but the PR list never was, so a 304
                     # would reconcile nothing forever. One
                     # unconditional fetch restores the list.
-                    ok2, prs2, etags2 = _fetch_pages(
+                    ok2, prs2, etags2 = _fetch_pages_safe(
                         store, client,
                         "%s/repos/%s/pulls?state=open&per_page=100"
                         % (API, full), use_etag=False)
                     if ok2 and prs2 is not None:
-                        views = [_pr_view(pr) for pr in prs2]
+                        views = _pr_views(prs2)
                         store.set_cursor("prs:%s" % repo["id"],
                                          json.dumps(views))
                         pulls_etags.update(etags2)
@@ -522,8 +573,7 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                 store, client, closed_url)
             if ok_c and closed:
                 open_numbers = {view["number"] for view in views}
-                for pr in closed:
-                    view = _pr_view(pr)
+                for view in _pr_views(closed):
                     if view["number"] in open_numbers:
                         continue
                     if store.has_open_incident(repo["id"],
@@ -537,8 +587,14 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                 _process_pr(store, client, repo, repo_view, pr, now,
                             registration, summary)
             except Exception:
+                # Fix S2-B1 (round 3): the log line itself must be
+                # shape-safe - pr.get("number") on a non-dict view
+                # raised again inside the guard and killed the
+                # cycle the guard existed to protect.
                 log.exception("poll cycle: PR %s in %s failed,"
-                              " continuing", pr.get("number"), full)
+                              " continuing",
+                              pr.get("number")
+                              if isinstance(pr, dict) else pr, full)
                 summary["failed_prs"] += 1
         _persist_etags(store, pulls_etags, now)
         _persist_etags(store, closed_etags, now)
