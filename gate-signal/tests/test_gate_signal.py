@@ -1805,6 +1805,49 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["passes"], aged_before + 1)
 
+    def test_rt93_pending_recheck_runs_before_oserror_reraise(self):
+        # Round-9 RT9-3 (MINOR): RT8-3's sibling. A
+        # non-FileNotFound OSError at open (the outbox path is
+        # a directory) propagated BEFORE either pending
+        # re-check, so on that pass shape a pending receipt
+        # with its delivery row on file neither attested nor
+        # aged - the one pass shape where "re-checked at the
+        # end of every consume pass" did not hold. The failure
+        # stays loud (the OSError still propagates, fix M7),
+        # but the store-side re-checks now run first.
+        st = self.make_store()
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 REGISTRATION, now=T0)
+        iid = result["incident"]["id"]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": iid,
+             "at": ts(5)}) + "\n" + json.dumps(
+            {"type": "ack", "incident_id": iid,
+             "text": "ACK " + iid, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)}) + "\n", encoding="utf-8")
+        engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(len(st.list_pending_receipts()), 1)
+        self.assertEqual(len(st.list_pending_acks()), 1)
+        # The retry tick lands the delivery row and sent_at.
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        eng.tick(T0)
+        # The consume path is a directory: open() raises
+        # IsADirectoryError, which still propagates...
+        outbox_dir = self.scratch / "bridge-outbox-dir"
+        outbox_dir.mkdir()
+        with self.assertRaises(OSError):
+            engine_mod.consume_bridge_outbox(st, outbox_dir)
+        # ...but both re-checks ran before the re-raise: the
+        # pending receipt attested and the pending ACK was
+        # re-judged and accepted.
+        self.assertTrue(st.delivery_exists(iid, "receipt"))
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
+        self.assertEqual(st.list_pending_receipts(), [])
+        self.assertEqual(st.list_pending_acks(), [])
+
     def test_r7m3_replayed_receipt_not_recounted(self):
         # Round-7 R7-m3 (MINOR): a re-judge rollback sets the
         # cursor BEFORE the receipt line, so the next pass

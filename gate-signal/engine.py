@@ -688,9 +688,20 @@ def consume_bridge_outbox(store, path, registration=None):
         _attest_pending_receipts(store, result)
         _rejudge_pending_acks(store, result, registration)
         return result
-    # Any other OSError (e.g. the path is a directory) propagates:
-    # intake must fail loudly so the drivers report it (fix M7),
-    # not silently consume nothing.
+    except OSError:
+        # Round-9 RT9-3: any other OSError (e.g. the path is a
+        # directory) still propagates - intake must fail loudly
+        # so the drivers report it (fix M7), not silently
+        # consume nothing - but round 8's RT8-3 sibling stood:
+        # the raise happened BEFORE either pending re-check, so
+        # on this pass shape pending rows neither attested nor
+        # aged, and the ruling's "re-checked at the end of
+        # every consume pass" did not hold. The re-checks are
+        # store-side like the missing-file path; run them
+        # first, then re-raise.
+        _attest_pending_receipts(store, result)
+        _rejudge_pending_acks(store, result, registration)
+        raise
     with handle:
         # Round-4 minor: stat the OPEN handle - the old
         # stat-then-open pair had a TOCTOU window where a

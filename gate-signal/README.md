@@ -149,7 +149,9 @@ receiver never ticks.
   Attestation is checked before ladder-completion expiry
   (round-8 S2-R8-1), and the re-check runs on every consume
   pass, including one whose outbox file is missing
-  (round-8 RT8-3). While pending it is not
+  (round-8 RT8-3) and one whose outbox open fails loudly,
+  e.g. the path is a directory (round-9 RT9-3: the
+  re-checks run before the error propagates). While pending it is not
   proof - it satisfies no ACK gate and stamps no `sent_at`.
   The send-then-crash window (fix M-G) is why the hold
   exists: the bridge's legitimate receipt can precede the
