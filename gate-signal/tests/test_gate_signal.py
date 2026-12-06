@@ -498,6 +498,39 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(inc["stage"], "resend")
         self.assertEqual(inc["sent_at"], T0)
 
+    def test_mb_notice_failure_does_not_abort_tick(self):
+        # Round-2 M-B: a sender failure inside _emit_notices used
+        # to propagate out of tick() before any due incident was
+        # processed (and killed poller.main's process). The notice
+        # now stays pending for a retry and the tick proceeds.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        green = check_run_payload(id=90000000009, conclusion="success",
+                                  completed_at=ts(300))
+        ingest_payload(st, green, now=ts(300))
+        other = ingest_payload(st, check_run_payload(
+            id=90000000041, check_suite={"id": 90000000042}))
+        self.assertEqual(other["status"], "created")
+
+        def flaky(action):
+            if action["kind"] in ("resolved_notice", "summary_notice"):
+                raise RuntimeError("notice sender died")
+            sent.append(action)
+
+        sent = []
+        eng = engine_mod.Engine(st, sender=flaky)
+        actions = eng.tick(ts(300))
+        # The due incident still ran (its whole ladder is due by
+        # ts(300); the point is the tick was not aborted).
+        self.assertIn("send", [a["kind"] for a in actions])
+        self.assertEqual(len(st.pending_notices()), 1)
+        good = []
+        eng2 = engine_mod.Engine(st, sender=good.append)
+        actions = eng2.tick(ts(400))
+        self.assertEqual([a["kind"] for a in actions],
+                         ["resolved_notice"])
+        self.assertEqual(st.pending_notices(), [])
+
     def test_m7_resend_skipped_with_receipt(self):
         # Fix M7: with a bridge delivery receipt on file, the +30s
         # stage does not resend; the ladder still advances.

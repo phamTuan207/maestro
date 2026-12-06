@@ -278,34 +278,47 @@ class Engine:
         and summary_notice rows exactly once each."""
         out = []
         for row in self.store.pending_notices():
-            inc = self.store.get_incident(row["incident_id"])
-            if inc is None:
-                self.store.mark_notice_emitted(row["id"])
+            # Fix M-B (round 2): per-notice isolation - a sender
+            # failure on one notice is logged and retried next tick;
+            # it must never abort the tick before due incidents run.
+            try:
+                action = self._emit_one_notice(row, now)
+            except Exception:
+                log.exception("notice %s for %s failed, continuing",
+                              row["kind"], row["incident_id"])
                 continue
-            if row["kind"] == "resolved_notice":
-                message = "RESOLVED %s green, no action needed" % inc["id"]
-            else:
-                message = ("RESOLVED %s green before first send,"
-                           " no action needed" % inc["id"])
-            action = {
-                "incident_id": inc["id"], "kind": row["kind"],
-                "author": inc["author"], "target_chat": inc["target_chat"],
-                "repo": inc["repo"], "pr": inc["pr_number"],
-                "check": inc["check_name"], "at": now,
-                "message": message,
-            }
-            if inc["target_chat"] is None:
-                # Undeliverable (B2 ruling): no chat to notify; the
-                # notice is recorded as such, never sent nowhere.
-                log.warning("notice %s for %s undeliverable: no"
-                            " target chat", row["kind"], inc["id"])
-                self.store.mark_notice_emitted(row["id"],
-                                               "undeliverable")
-                continue
-            self.sender(action)
-            self.store.mark_notice_emitted(row["id"])
-            out.append(action)
+            if action is not None:
+                out.append(action)
         return out
+
+    def _emit_one_notice(self, row, now):
+        inc = self.store.get_incident(row["incident_id"])
+        if inc is None:
+            self.store.mark_notice_emitted(row["id"])
+            return None
+        if row["kind"] == "resolved_notice":
+            message = "RESOLVED %s green, no action needed" % inc["id"]
+        else:
+            message = ("RESOLVED %s green before first send,"
+                       " no action needed" % inc["id"])
+        action = {
+            "incident_id": inc["id"], "kind": row["kind"],
+            "author": inc["author"], "target_chat": inc["target_chat"],
+            "repo": inc["repo"], "pr": inc["pr_number"],
+            "check": inc["check_name"], "at": now,
+            "message": message,
+        }
+        if inc["target_chat"] is None:
+            # Undeliverable (B2 ruling): no chat to notify; the
+            # notice is recorded as such, never sent nowhere.
+            log.warning("notice %s for %s undeliverable: no"
+                        " target chat", row["kind"], inc["id"])
+            self.store.mark_notice_emitted(row["id"],
+                                           "undeliverable")
+            return None
+        self.sender(action)
+        self.store.mark_notice_emitted(row["id"])
+        return action
 
     def _run_due(self, inc, now):
         out = []
@@ -421,6 +434,7 @@ def main():
                         help="who took over (with --takeover)")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
     os.makedirs(os.path.dirname(args.db), exist_ok=True)
     store = store_mod.Store(args.db)
     if args.takeover:
@@ -432,9 +446,16 @@ def main():
     outbox = args.bridge_outbox or str(
         Path(args.db).parent / "bridge-outbox.jsonl")
     while True:
-        intake = consume_bridge_outbox(store, outbox)
-        actions = eng.tick()
-        print(json.dumps({"intake": intake, "actions": len(actions)}))
+        # Fix M-B: one bad cycle step never kills the driver.
+        try:
+            intake = consume_bridge_outbox(store, outbox)
+            actions = eng.tick()
+            print(json.dumps({"intake": intake,
+                              "actions": len(actions)}))
+        except Exception:
+            log.exception("engine driver cycle failed, continuing")
+            if args.once:
+                return 1
         if args.once:
             return 0
         time.sleep(args.interval)

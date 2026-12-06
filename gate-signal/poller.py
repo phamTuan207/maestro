@@ -522,6 +522,7 @@ def main():
                         help="bridge outbox JSONL (default: next to the db)")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
     token = get_token()
     if not token:
         print("UNVERIFIED live polling: no GITHUB_TOKEN/GH_TOKEN and"
@@ -552,15 +553,32 @@ def main():
     outbox = args.bridge_outbox or str(
         Path(args.db).parent / "bridge-outbox.jsonl")
     while True:
-        summary = poll_cycle(store, client, repos, store_mod.now_ts(),
-                             registration)
-        # Fix B3/M7: the production driver — bridge intake, then the
-        # escalation tick, every cycle.
-        summary["intake"] = engine_mod.consume_bridge_outbox(store, outbox)
-        summary["tick_actions"] = len(eng.tick())
-        print(json.dumps(summary))
+        # Fix M-B (round 2): each cycle step is contained - a failed
+        # cycle, intake or tick is logged and the driver lives on;
+        # the old loop died on the first exception anywhere.
+        summary = None
+        try:
+            summary = poll_cycle(store, client, repos,
+                                 store_mod.now_ts(), registration)
+        except Exception:
+            log.exception("poll cycle failed, driver continuing")
+        if summary is not None:
+            # Fix B3/M7: the production driver - bridge intake,
+            # then the escalation tick, every cycle.
+            try:
+                summary["intake"] = engine_mod.consume_bridge_outbox(
+                    store, outbox)
+            except Exception:
+                log.exception("bridge intake failed, continuing")
+                summary["intake"] = {"acks": 0, "receipts": 0}
+            try:
+                summary["tick_actions"] = len(eng.tick())
+            except Exception:
+                log.exception("escalation tick failed, continuing")
+                summary["tick_actions"] = 0
+            print(json.dumps(summary))
         if args.once:
-            return 0
+            return 0 if summary is not None else 1
         time.sleep(args.interval)
 
 
