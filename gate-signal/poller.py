@@ -372,6 +372,14 @@ def _fetch_pages(store, client, url, list_key=None, use_etag=True,
         status, data, etag, headers = client.get(current, etag_in)
         if status == 304 and first:
             return True, None, {}
+        if status == 304:
+            # Round-3 minor: a 304 on a non-first page used to
+            # fail the whole fetch. ETags are only sent on page 1,
+            # so this is unreachable today; treat it as the end of
+            # the list with the items so far rather than a failure.
+            log.warning("304 on a later page of %s; treating as"
+                        " end of list", url)
+            return True, items, etags
         if status != 200 or data is None:
             return False, None, {}
         if etag:
@@ -756,7 +764,11 @@ def main():
     for spec in args.repo:
         repo_id, _, full = spec.partition("=")
         repos.append({"id": int(repo_id), "full_name": full})
-    os.makedirs(os.path.dirname(args.db), exist_ok=True)
+    # Round-3 minor: a bare --db filename has dirname "" and
+    # makedirs("") raised; only create a directory when named.
+    _db_dir = os.path.dirname(args.db)
+    if _db_dir:
+        os.makedirs(_db_dir, exist_ok=True)
     # Fix M5: single-writer discipline — one poller/driver process
     # owns the store file; a second one refuses to start.
     lock_handle = open(args.db + ".lock", "a+")
@@ -814,12 +826,16 @@ def main():
         if summary is not None:
             summary["intake"] = intake
             summary["tick_actions"] = tick_actions
+            # Round-3 minor: undeliverable firings are counted in
+            # the summary, not only in the log.
+            summary["undeliverable"] = eng.last_undeliverable
             print(json.dumps(summary))
         if args.once:
             # Round-3 minor: an intake failure is a failure - the
             # old code defaulted the intake summary and returned 0
             # while ACK intake was broken, so a supervisor saw
             # success.
+            lock_handle.close()
             return 0 if summary is not None and not intake_failed \
                 else 1
         time.sleep(args.interval)

@@ -325,7 +325,15 @@ def persisted_required_checks(store, repo_id):
     for _key, raw in store.cursor_items("required:%s:" % repo_id):
         try:
             entry = json.loads(raw)
-            contexts.update(entry["contexts"])
+            cached = entry["contexts"]
+            if not isinstance(cached, list) or not all(
+                    isinstance(item, str) for item in cached):
+                # Round-3 minor: the N15 bug class on the receiver
+                # side - a string-typed cache entry used to become
+                # a set of single characters and the webhook lane
+                # dropped the real required check.
+                continue
+            contexts.update(cached)
         except (ValueError, KeyError, TypeError):
             continue
     return contexts or None
@@ -492,7 +500,11 @@ def main():
               " handler will refuse all webhook deliveries (fail"
               " closed, fix B5)", file=sys.stderr)
         log.error("no webhook secret configured; failing closed")
-    os.makedirs(os.path.dirname(args.db), exist_ok=True)
+    # Round-3 minor: a bare --db filename has dirname "" and
+    # makedirs("") raised; only create a directory when named.
+    _db_dir = os.path.dirname(args.db)
+    if _db_dir:
+        os.makedirs(_db_dir, exist_ok=True)
     store = store_mod.Store(args.db)
     registration = registration_mod.default_registration()
     if isinstance(registration, registration_mod.NullRegistrationSource):

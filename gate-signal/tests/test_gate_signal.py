@@ -454,6 +454,144 @@ class GateSignalTest(unittest.TestCase):
             self.assertEqual(engine_mod.main(), 0)
         self.assertEqual(st.get_incident(iid)["status"], "acked")
 
+    def test_minors_round3_batch(self):
+        # Round-3 MINORs 1, 2, 3, 7, 8, 9, 11, 12, 14, 15 (the
+        # rest are pinned by their own tests: 4/5/6/10/16/18 in
+        # fixes 1, 2, 5 and 7; 17 is a docstring correction; 19 is
+        # the draft amendment; 13 is the lock-handle close on the
+        # --once paths).
+        # (1) receiver persisted requiredness: a string-typed
+        # cache entry is skipped, not exploded into characters.
+        st = self.make_store("minors-1.db")
+        st.set_cursor("required:%d:main" % REPO_ID, json.dumps(
+            {"contexts": "arch-guard", "at": T0}))
+        self.assertIsNone(receiver.persisted_required_checks(
+            st, REPO_ID))
+        st.set_cursor("required:%d:main" % REPO_ID, json.dumps(
+            {"contexts": ["arch-guard"], "at": T0}))
+        self.assertEqual(receiver.persisted_required_checks(
+            st, REPO_ID), {"arch-guard"})
+        # (2) documented asymmetry (see mark_green): an app-less
+        # green DOES close a known app's incident - lanes with no
+        # app identity must still resolve - while a green naming
+        # the WRONG app stays blocked (fix N4). Pinned as the
+        # deliberate behavior.
+        st = self.make_store("minors-2.db")
+        red = receiver.ingest(st, make_event(
+            source="check_run", provider_id=90000000001, run_id=222,
+            attempt=0, app_id=123), REQUIRED, REGISTRATION, now=T0)
+        iid = red["incident"]["id"]
+        outcome = receiver.ingest(st, make_event(
+            source="check_run", provider_id=90000000001, run_id=222,
+            attempt=0, app_id=999, outcome="green", red_at=ts(300)),
+            REQUIRED, REGISTRATION, now=ts(300))
+        self.assertEqual(outcome["matched"], 0)
+        self.assertEqual(st.get_incident(iid)["status"], "open")
+        outcome = receiver.ingest(st, make_event(
+            source="check_run", provider_id=90000000001, run_id=222,
+            attempt=0, app_id=None, outcome="green", red_at=ts(300)),
+            REQUIRED, REGISTRATION, now=ts(300))
+        self.assertEqual(outcome["matched"], 1)
+        # (3) a 304 on a non-first page ends the list with the
+        # items so far instead of failing the fetch.
+        class PageClient:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, url, etag=None):
+                self.calls += 1
+                if self.calls == 1:
+                    return 200, [{"number": 1}], None, {
+                        "Link": '<https://x/page2>; rel="next"'}
+                return 304, None, None, {}
+
+        st = self.make_store("minors-3.db")
+        ok, items, _etags = poller._fetch_pages(
+            st, PageClient(), "https://x/page1")
+        self.assertTrue(ok)
+        self.assertEqual(items, [{"number": 1}])
+        # (7) no repo and no URL: no double-slash fallback.
+        self.assertEqual(engine_mod._url_line(
+            {"url": None, "repo": None, "pr_number": 1372}),
+            "(no URL available)")
+        self.assertEqual(engine_mod._url_line(
+            {"url": None, "repo": REPO, "pr_number": 1372}),
+            "https://github.com/%s/pull/1372" % REPO)
+        # (8) record_ack logs instead of raising on non-bindable
+        # field types.
+        st = self.make_store("minors-8.db")
+        inc, _ = self.make_sent_incident(st)
+        before = st.conn.execute(
+            "SELECT COUNT(*) FROM acks").fetchone()[0]
+        accepted, _reason = st.record_ack(
+            inc["id"], text="ACK " + inc["id"],
+            chat_id={"x": 1}, sender_id={"y": 2},
+            sender_verified=True, msg_ts=ts(3600))
+        self.assertFalse(accepted)
+        after = st.conn.execute(
+            "SELECT COUNT(*) FROM acks").fetchone()[0]
+        self.assertEqual(after, before + 1)
+        # (9) + (15) undeliverable firings are counted per tick,
+        # and their audit rows are capped at one per
+        # incident+stage per hour.
+        st = self.make_store("minors-9.db")
+        created = receiver.ingest(st, make_event(), REQUIRED, None,
+                                  now=T0)
+        self.assertEqual(created["status"], "created")
+        eng = engine_mod.Engine(st, sender=lambda a: None)
+        for moment in (T0, ts(30), ts(60), ts(120), ts(300),
+                       ts(600), ts(900)):
+            eng.tick(moment)
+        self.assertGreaterEqual(eng.last_undeliverable, 1)
+        rows = st.conn.execute(
+            "SELECT kind, COUNT(*) FROM deliveries"
+            " WHERE detail LIKE '%:undeliverable%'"
+            " GROUP BY kind").fetchall()
+        counts = {row[0]: row[1] for row in rows}
+        self.assertEqual(counts.get("backup"), 1)
+        self.assertEqual(sum(counts.values()), 5)
+        # (14) a parseable red-anchored due is re-anchored to
+        # detected_at at store open (N9 partial).
+        st = self.make_store("minors-14.db")
+        created = receiver.ingest(st, make_event(), REQUIRED,
+                                  REGISTRATION, now=T0)
+        iid = created["incident"]["id"]
+        st.conn.execute(
+            "UPDATE incidents SET detected_at = ?, stage = 'resend',"
+            " next_action_due = ? WHERE id = ?",
+            (ts(120), ts(30), iid))
+        st.conn.commit()
+        st.close()
+        reopened = Store(st.path)
+        self.stores.append(reopened)
+        self.assertEqual(
+            reopened.get_incident(iid)["next_action_due"], ts(150))
+        # (11) engine.main --takeover under a held lock: rc 3 and
+        # no DB file created (the flock now precedes the Store).
+        db = self.scratch / "locked.db"
+        handle = open(str(db) + ".lock", "a+")
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with mock.patch.object(
+                    sys, "argv",
+                    ["engine.py", "--db", str(db), "--takeover",
+                     "gs-x", "--by", "coord"]):
+                self.assertEqual(engine_mod.main(), 3)
+        finally:
+            handle.close()
+        self.assertFalse(db.exists())
+        # (12) a bare --db filename no longer crashes engine.main.
+        cwd = os.getcwd()
+        os.chdir(self.scratch)
+        try:
+            with mock.patch.object(
+                    sys, "argv",
+                    ["engine.py", "--db", "bare.db", "--once"]):
+                self.assertEqual(engine_mod.main(), 0)
+        finally:
+            os.chdir(cwd)
+        self.assertTrue((self.scratch / "bare.db").exists())
+
     def test_m11_two_prs_two_incidents(self):
         # Fix M11: one webhook payload naming two PRs yields one
         # incident per PR, not just the first.

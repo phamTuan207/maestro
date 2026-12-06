@@ -401,6 +401,22 @@ class Store:
         On a match, owner_ack_at is the message timestamp and the
         delivery obligation closes; the post-ACK reminder is scheduled.
         """
+        # Round-3 minor: non-bindable field types (a dict chat_id
+        # from a malformed bridge entry) used to raise
+        # sqlite3.ProgrammingError out of the acks INSERT - the
+        # attempt was never logged, and a direct caller saw a
+        # raise instead of (False, reason). A repr is bound for
+        # storage and comparison instead; a repr never equals a
+        # real chat or author, so the verdict is unchanged.
+        def bindable(value):
+            if value is None or isinstance(value, (str, int, float)):
+                return value
+            return repr(value)
+
+        chat_id = bindable(chat_id)
+        sender_id = bindable(sender_id)
+        msg_ts = bindable(msg_ts)
+        replied_to_id = bindable(replied_to_id)
         inc = self.get_incident(iid)
 
         def done(result, reason):
@@ -415,7 +431,7 @@ class Store:
 
         if inc is None:
             return done("invalid", "unknown incident")
-        if text is None or text.strip() != "ACK " + iid:
+        if not isinstance(text, str) or text.strip() != "ACK " + iid:
             return done("invalid", "text mismatch")
         if chat_id != inc["target_chat"]:
             return done("invalid", "wrong chat")
@@ -491,6 +507,14 @@ class Store:
                 continue  # fix RB4: another provider's green
             if app_id is not None and row["app_id"] != app_id:
                 continue  # fix N4: unknown-app rows no longer match
+            # Round-3 minor (documented asymmetry, deliberate): an
+            # app-LESS green still closes a known app's row. The
+            # reverse of N4 is NOT applied: lanes that carry no app
+            # identity at all (status and suite-level events, and
+            # payloads where GitHub omits the app) must still be
+            # able to resolve the incident, while a green that
+            # positively asserts the WRONG app (N4) is the
+            # dangerous direction and stays blocked.
             if row["red_at"] and green_at < row["red_at"]:
                 continue  # a green predating its red closes nothing
             status = "resolved" if row["sent_at"] else "self_resolved"
@@ -642,6 +666,20 @@ class Store:
                         row["stage"], 0)
                     due = fmt_ts(parse_ts(detected)
                                  + timedelta(seconds=offset))
+                elif row["status"] == "open" and red != detected \
+                        and row["stage"] in (
+                            "send", "resend", "escalate", "takeover"):
+                    # Round-3 minor (N9 partial): a PARSEABLE due
+                    # anchored to red_at (pre-ruling rows) fires
+                    # early by the detection lag. When the due is
+                    # exactly the red-anchored ladder value,
+                    # re-anchor it to detected_at (ruling 1).
+                    offset = self._STAGE_DUE_OFFSETS.get(
+                        row["stage"], 0)
+                    if due == fmt_ts(parse_ts(red)
+                                     + timedelta(seconds=offset)):
+                        due = fmt_ts(parse_ts(detected)
+                                     + timedelta(seconds=offset))
                 if row["next_action_due"] != due:
                     updates["next_action_due"] = due
             if updates:
@@ -651,6 +689,16 @@ class Store:
                     "UPDATE incidents SET %s WHERE id = ?" % assignments,
                     tuple(updates.values()) + (row["id"],))
         self.conn.commit()
+
+    def undeliverable_recorded_since(self, iid, stage, since):
+        """True when an ':undeliverable' audit row for this
+        incident+stage exists at or after `since` (round-3 minor:
+        caps the per-firing audit growth for open incidents)."""
+        cur = self.conn.execute(
+            "SELECT 1 FROM deliveries WHERE incident_id = ?"
+            " AND kind = ? AND detail LIKE '%:undeliverable'"
+            " AND at >= ? LIMIT 1", (iid, stage, since))
+        return cur.fetchone() is not None
 
     def delete_cursor(self, key):
         self.conn.execute("DELETE FROM cursor WHERE key = ?",

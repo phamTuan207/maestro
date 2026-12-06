@@ -76,10 +76,14 @@ BACKUP_EVERY = 300
 
 def _url_line(inc):
     """Fix N13 (round 2): never emit a blank URL line; fall back to
-    the PR's canonical URL when the event carried none."""
+    the PR's canonical URL when the event carried none. Round-3
+    minor: with no repo either, the fallback URL was a
+    double-slash https://github.com//pull/N - say so instead."""
     if inc.get("url"):
         return inc["url"]
-    return "https://github.com/%s/pull/%s" % (inc.get("repo") or "",
+    if not inc.get("repo"):
+        return "(no URL available)"
+    return "https://github.com/%s/pull/%s" % (inc["repo"],
                                               inc["pr_number"])
 
 
@@ -307,8 +311,11 @@ def consume_bridge_outbox(store, path, registration=None):
     try:
         with open(path, "rb") as handle:
             raw = handle.read(snapshot.st_size)
-    except OSError:
-        return result
+    except FileNotFoundError:
+        return result  # rotated away between stat and open
+    # Any other OSError (e.g. the path is a directory) propagates:
+    # intake must fail loudly so the drivers report it (fix M7),
+    # not silently consume nothing.
     offset = _outbox_offset(store, raw, inode)
     chunk = raw[offset:]
     if chunk and not chunk.endswith(b"\n"):
@@ -370,6 +377,7 @@ class Engine:
     def __init__(self, store, sender=None, coordinator_chat=None,
                  oncall_chat=None, registration=None):
         self.store = store
+        self.last_undeliverable = 0
         self.sender = sender if sender is not None \
             else outbox_sender(store.path)
         # Fix M4 (round 3): when a registration source is wired in,
@@ -403,6 +411,11 @@ class Engine:
     def tick(self, now=None):
         now = store_mod.coerce_ts(now or store_mod.now_ts())
         actions = []
+        # Round-3 minor: undeliverable firings were invisible in
+        # driver output (tick_actions=0 looked like "nothing
+        # due"). The count is tracked per tick and surfaced by
+        # both mains.
+        self._undeliverable_count = 0
         actions.extend(self._emit_notices(now))
         for inc in self.store.due_incidents(now):
             # Fix B9: per-incident isolation — one poisoned row must
@@ -416,11 +429,17 @@ class Engine:
             except Exception:
                 log.exception("tick: incident %s failed, continuing",
                               inc.get("id"))
+        self.last_undeliverable = self._undeliverable_count
         return actions
 
     def _emit_notices(self, now):
         """Delivery consumer (fix M8): emit queued resolved_notice
-        and summary_notice rows exactly once each."""
+        and summary_notice rows exactly once each - modulo the
+        send-then-mark crash window accepted for stage sends
+        (fix M-G, round-3 minor): a crash between the send and
+        mark_notice_emitted can re-emit a notice once, so the
+        honest claim is exactly-once absent a crash,
+        at-least-once under one."""
         out = []
         for row in self.store.pending_notices():
             # Fix M-B (round 2): per-notice isolation - a sender
@@ -500,13 +519,25 @@ class Engine:
                 # call the sender, never stamp sent_at, never drop
                 # the incident: record the firing internally and let
                 # the ladder advance, so it keeps escalating.
+                self._undeliverable_count = getattr(
+                    self, "_undeliverable_count", 0) + 1
                 if not self.store.delivery_exists_for(
                         inc["id"], stage, due_key + ":undeliverable"):
-                    self.store.record_delivery(
-                        inc["id"], stage, now,
-                        detail=due_key + ":undeliverable")
-                    log.warning("undeliverable %s for %s: no target"
-                                " chat", stage, inc["id"])
+                    # Round-3 minor: cap the audit growth - an
+                    # open undeliverable incident otherwise gains a
+                    # row per firing (~288/day on the backup stage).
+                    # One row per incident+stage per hour is kept;
+                    # the firing itself still counts and advances.
+                    hour_ago = store_mod.fmt_ts(
+                        store_mod.parse_ts(now)
+                        - timedelta(hours=1))
+                    if not self.store.undeliverable_recorded_since(
+                            inc["id"], stage, hour_ago):
+                        self.store.record_delivery(
+                            inc["id"], stage, now,
+                            detail=due_key + ":undeliverable")
+                        log.warning("undeliverable %s for %s: no"
+                                    " target chat", stage, inc["id"])
                 self._advance(inc, stage, now, sent=False)
                 inc = self.store.get_incident(inc["id"])
                 continue
@@ -599,24 +630,35 @@ def main():
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    os.makedirs(os.path.dirname(args.db), exist_ok=True)
-    store = store_mod.Store(args.db)
+    # Round-3 minor: a bare --db filename has dirname "" and
+    # makedirs("") raised; only create a directory when named.
+    _db_dir = os.path.dirname(args.db)
+    if _db_dir:
+        os.makedirs(_db_dir, exist_ok=True)
     if args.takeover and not args.by:
         parser.error("--takeover requires --by (fix N5)")
-    if args.takeover:
-        row = store.record_takeover(args.takeover, store_mod.now_ts(),
-                                    by=args.by)
-        print(json.dumps(row))
-        return 0 if row else 2
     # Fix M-C: same single-writer flock as poller.main - a second
     # driver (poller or standalone engine) refuses to start.
+    # Round-3 minor: the flock is taken BEFORE the Store is built
+    # and --takeover no longer bypasses it - a locked-out run used
+    # to create the DB file anyway (rc 3 with side effects) and a
+    # takeover recorded under a running driver (rc 0), leaving the
+    # M-C double-action window open on this path.
     lock_handle = open(args.db + ".lock", "a+")
     try:
         fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         print("another gate-signal driver holds %s.lock; exiting"
               % args.db)
+        lock_handle.close()
         return 3
+    store = store_mod.Store(args.db)
+    if args.takeover:
+        row = store.record_takeover(args.takeover, store_mod.now_ts(),
+                                    by=args.by)
+        print(json.dumps(row))
+        lock_handle.close()
+        return 0 if row else 2
     registration = registration_mod.default_registration()
     if isinstance(registration,
                   registration_mod.NullRegistrationSource):
@@ -649,11 +691,14 @@ def main():
         try:
             actions = eng.tick()
             print(json.dumps({"intake": intake,
-                              "actions": len(actions)}))
+                              "actions": len(actions),
+                              "undeliverable":
+                                  eng.last_undeliverable}))
         except Exception:
             log.exception("escalation tick failed, continuing")
             failed = True
         if args.once:
+            lock_handle.close()
             return 1 if failed else 0
         time.sleep(args.interval)
 
