@@ -1522,6 +1522,62 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(st.list_pending_receipts(), [])
         self.assertFalse(st.delivery_exists(iid2, "receipt"))
 
+    def test_rt81_ack_in_crash_window_deferred_until_retry(self):
+        # Round-8 RT8-1 (MAJOR): the ACK side of the
+        # send-then-crash window. The bridge's receipt AND the
+        # author's genuine ACK are consumed BEFORE the retry
+        # tick re-sends: no delivery row, no sent_at yet.
+        # Round 7 healed the receipt side (it pends and later
+        # attests), but the ACK was rejected "ack not after
+        # sent_at" - a reason the round-6 N3 deferral does not
+        # cover - counted final and permanently lost, so the
+        # incident attested and then stayed open forever. The
+        # ACK now pends on that reason too and is re-judged
+        # once sent_at and the receipt have both landed; it is
+        # never accepted before both gate halves hold.
+        st = self.make_store()
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 REGISTRATION, now=T0)
+        iid = result["incident"]["id"]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": iid,
+             "at": ts(5)}) + "\n" + json.dumps(
+            {"type": "ack", "incident_id": iid,
+             "text": "ACK " + iid, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)}) + "\n", encoding="utf-8")
+        first = engine_mod.consume_bridge_outbox(st, outbox)
+        # Pass 1: the receipt pends and the ACK pends - neither
+        # is counted, and the incident is still open.
+        self.assertEqual(first, {"acks": 0, "receipts": 0,
+                                 "acks_rejected": 0})
+        self.assertEqual(len(st.list_pending_receipts()), 1)
+        self.assertEqual(len(st.list_pending_acks()), 1)
+        self.assertEqual(st.get_incident(iid)["status"], "open")
+        self.assertIsNone(st.get_incident(iid)["sent_at"])
+        # The retry tick re-sends (the accepted duplicate) and
+        # stamps sent_at.
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        self.assertEqual([a["kind"] for a in eng.tick(T0)],
+                         ["send"])
+        self.assertIsNotNone(st.get_incident(iid)["sent_at"])
+        # Pass 2: the pending receipt attests first, then the
+        # pending ACK is re-judged and accepted - exactly one
+        # ack across all passes, and the incident closes.
+        second = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(second["receipts"], 1)
+        self.assertEqual(second["acks"], 1)
+        self.assertEqual(second["acks_rejected"], 0)
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
+        self.assertEqual(st.list_pending_acks(), [])
+        # Pass 3: nothing is re-judged or double-counted.
+        third = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(third, {"acks": 0, "receipts": 0,
+                                 "acks_rejected": 0})
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
+
     def test_r7m3_replayed_receipt_not_recounted(self):
         # Round-7 R7-m3 (MINOR): a re-judge rollback sets the
         # cursor BEFORE the receipt line, so the next pass

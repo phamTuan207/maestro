@@ -95,7 +95,22 @@ TAIL_WINDOW = 256
 # discarded; it expires uncounted when the incident's ladder
 # completes or after this many consume passes without its
 # delivery row. It arms nothing while pending.
+# Round-8 S2-R8-2: the creating pass is the first COUNTED pass
+# (the end-of-pass re-check ages a row created moments earlier
+# in the same pass), so the effective lifetime is this bound
+# plus one: a row is dropped at the re-check where its pass
+# count exceeds the bound, i.e. after at most 21 consume
+# passes in total.
 PENDING_RECEIPT_MAX_PASSES = 20
+
+# Round-8 RT8-1: a genuine ACK judged before any sent_at
+# exists (the send-then-crash window) is held PENDING under
+# the same discipline as pending receipts - same bound, same
+# counting (the creating pass counts), expiry uncounted at
+# ladder completion or past the bound. It is never accepted
+# before both ACK-gate halves (sent_at AND a receipt on file)
+# hold.
+PENDING_ACK_MAX_PASSES = PENDING_RECEIPT_MAX_PASSES
 
 
 def _url_line(inc):
@@ -453,6 +468,118 @@ def _attest_pending_receipts(store, result):
                         iid, PENDING_RECEIPT_MAX_PASSES)
 
 
+def _sent_at_missing(store, iid):
+    """Round-8 RT8-1: True when the incident has no usable
+    sent_at yet - the stamp is absent or unparseable (an
+    unparseable stamp reads as unset in record_ack too, fix
+    B3). Only then is an "ack not after sent_at" rejection
+    not-yet-final: the delivery that stamps sent_at is
+    plausibly still in flight. With a parseable sent_at the
+    same reason is final (the message genuinely predates the
+    send, or its own timestamp is unusable)."""
+    inc = store.get_incident(iid)
+    if inc is None or not inc["sent_at"]:
+        return inc is not None
+    return store_mod._parse_iso(inc["sent_at"]) is None
+
+
+def _ack_not_yet_final(store, iid, reason):
+    """Round-8 RT8-1: the rejection reasons a pending ACK can
+    still outgrow on a later pass - its receipt has not landed
+    yet, or no sent_at exists yet for it to be after. Any
+    other reason is a final judgement."""
+    if reason == "no bridge receipt on file":
+        return True
+    if reason == "ack not after sent_at":
+        return _sent_at_missing(store, iid)
+    return False
+
+
+def _rejudge_pending_acks(store, result, registration=None):
+    """Round-8 RT8-1: re-judge ACKs held pending because they
+    were judged before any sent_at existed (the send-then-
+    crash window - round 7's pending receipts healed the
+    receipt side of that window, but the companion ACK was
+    rejected "ack not after sent_at", a reason the round-6 N3
+    deferral does not cover, counted final and lost, so the
+    incident stayed open forever).
+
+    Runs at the end of every consume pass, AFTER
+    _attest_pending_receipts, so a receipt attested by a
+    delivery row that landed since the last pass is on file
+    before the ACK is re-judged. A pending ACK resolves
+    exactly once: accepted (counted here), finally rejected
+    (counted here, with the round-7 R7-m2 duplicate rule), or
+    expired UNCOUNTED when the incident's ladder completes
+    (closed, green, superseded, or gone) or after
+    PENDING_ACK_MAX_PASSES passes - the same bounded
+    discipline as pending receipts. It is never accepted
+    before both gate halves hold: the re-judge is a plain
+    record_ack, which enforces sent_at AND the receipt.
+    """
+    for row in store.list_pending_acks():
+        iid = row["incident_id"]
+        inc = store.get_incident(iid)
+        if inc is None or inc["status"] != "open" \
+                or inc["green_at"] or inc["superseded_by"]:
+            store.drop_pending_ack(row["id"])
+            log.info("bridge outbox: pending ack for %s expired"
+                     " uncounted (incident %s)",
+                     iid, "gone" if inc is None else "closed")
+            continue
+        try:
+            entry = json.loads(row["entry"])
+        except ValueError:
+            store.drop_pending_ack(row["id"])
+            log.warning("bridge outbox: pending ack for %s is"
+                        " not JSON, dropping it", iid)
+            continue
+        try:
+            applied, reason = _apply_outbox_entry_detailed(
+                store, entry, registration)
+        except sqlite3.OperationalError:
+            # Transient: leave the row pending for the next
+            # pass, unaged - the re-judge never happened.
+            log.exception("bridge outbox: transient store"
+                          " failure re-judging pending ack for"
+                          " %s; retried next consume", iid)
+            continue
+        except Exception:
+            # Permanent for this entry (mirrors apply_entry's
+            # classification): drop it rather than wedge every
+            # later pass behind it.
+            log.exception("bridge outbox: pending ack for %s"
+                          " hit a permanent error, dropping it",
+                          iid)
+            store.drop_pending_ack(row["id"])
+            continue
+        if applied == "ack":
+            result["acks"] += 1
+            store.drop_pending_ack(row["id"])
+        elif applied == "ack_rejected" \
+                and _ack_not_yet_final(store, iid, reason):
+            if store.age_pending_ack(row["id"]) \
+                    > PENDING_ACK_MAX_PASSES:
+                store.drop_pending_ack(row["id"])
+                log.warning("bridge outbox: pending ack for %s"
+                            " expired uncounted after %d passes"
+                            " without both ACK-gate halves",
+                            iid, PENDING_ACK_MAX_PASSES)
+        elif applied == "ack_rejected":
+            inc = store.get_incident(iid)
+            if not (reason == "incident no longer open"
+                    and inc is not None
+                    and inc["status"] == "acked"):
+                # Round-7 R7-m2, mirrored: a duplicate against
+                # an already-acked incident is not a rejection.
+                result["acks_rejected"] += 1
+            store.drop_pending_ack(row["id"])
+        else:
+            # The entry no longer applies at all (e.g. its
+            # shape fails validation on re-judge): drop it.
+            store.drop_pending_ack(row["id"])
+
+
 def consume_bridge_outbox(store, path, registration=None):
     """Bridge intake (fix M7): read new lines of the bridge outbox
     JSONL and apply them - ACK entries go through the five-condition
@@ -505,6 +632,12 @@ def consume_bridge_outbox(store, path, registration=None):
     re-judge, so a receipt attested by a delivery row that
     landed since the last pass can satisfy a deferred ACK in
     the same pass.
+
+    Round-8 RT8-1: an ACK rejected only because no sent_at
+    exists yet (the same send-then-crash window, ACK side) is
+    held pending (Store.add_pending_ack) instead of counted
+    final, and re-judged at the end of every pass after the
+    pending receipts - see _rejudge_pending_acks.
     """
     result = {"acks": 0, "receipts": 0, "acks_rejected": 0}
     path = Path(path)
@@ -573,6 +706,27 @@ def consume_bridge_outbox(store, path, registration=None):
             return True
         except Exception:
             log.exception("bridge outbox: entry failed, skipping")
+            return True
+        if applied == "ack_rejected" \
+                and reason == "ack not after sent_at" \
+                and _sent_at_missing(
+                    store, entry.get("incident_id")):
+            # Round-8 RT8-1: the ACK was judged before any
+            # sent_at existed (send-then-crash window). That
+            # rejection is not final - the retry tick has not
+            # re-sent yet - but round 6's deferral covers only
+            # the no-receipt reason, so the ACK was counted
+            # rejected and consumed for good. Hold it PENDING
+            # instead (Store.add_pending_ack), re-judged on
+            # later passes by _rejudge_pending_acks; it counts
+            # only when it resolves there.
+            store.add_pending_ack(
+                entry.get("incident_id"),
+                json.dumps(entry, sort_keys=True))
+            log.warning("bridge outbox: ack for %s judged"
+                        " before any sent_at exists; holding"
+                        " it pending for the retry",
+                        entry.get("incident_id"))
             return True
         if allow_defer and applied == "ack_rejected" \
                 and reason == "no bridge receipt on file":
@@ -692,6 +846,12 @@ def consume_bridge_outbox(store, path, registration=None):
                 new_offset = offset + line_start
                 stopped = True
                 break
+    # Round-8 RT8-1: re-judge ACKs held pending for a missing
+    # sent_at, after the pending receipts above - a receipt
+    # attested this pass can satisfy a pending ACK in the same
+    # pass. Store-side like the attestation, so it also runs
+    # on a stopped pass.
+    _rejudge_pending_acks(store, result, registration)
     store.set_cursor("bridge_outbox_cursor", json.dumps(
         {"inode": inode, "offset": new_offset, "size": len(raw),
          "tail": hashlib.sha256(

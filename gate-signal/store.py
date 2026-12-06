@@ -187,6 +187,13 @@ CREATE TABLE IF NOT EXISTS pending_receipts (
   passes INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (incident_id, at)
 );
+CREATE TABLE IF NOT EXISTS pending_acks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  incident_id TEXT NOT NULL,
+  entry TEXT NOT NULL,
+  passes INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (incident_id, entry)
+);
 CREATE TABLE IF NOT EXISTS cursor (
   key TEXT PRIMARY KEY,
   value TEXT
@@ -697,6 +704,48 @@ class Store:
         cur = self.conn.execute(
             "SELECT passes FROM pending_receipts"
             " WHERE incident_id = ? AND at = ?", (iid, at))
+        row = cur.fetchone()
+        return row["passes"] if row is not None else 0
+
+    def add_pending_ack(self, iid, entry_json):
+        """Round-8 RT8-1: hold a genuine ACK that was judged
+        before any sent_at existed (the send-then-crash
+        window: the author's reply can reach the outbox before
+        the retry tick re-sends and stamps sent_at). The entry
+        is stored verbatim and re-judged by the engine on later
+        consume passes (engine._rejudge_pending_acks); while
+        pending it closes nothing and counts nowhere. An
+        identical entry pends once (UNIQUE incident_id+entry).
+        """
+        self.conn.execute(
+            "INSERT OR IGNORE INTO pending_acks"
+            " (incident_id, entry, passes) VALUES (?, ?, 0)",
+            (iid, entry_json))
+        self.conn.commit()
+
+    def list_pending_acks(self):
+        cur = self.conn.execute(
+            "SELECT id, incident_id, entry, passes"
+            " FROM pending_acks ORDER BY id")
+        return cur.fetchall()
+
+    def drop_pending_ack(self, row_id):
+        self.conn.execute(
+            "DELETE FROM pending_acks WHERE id = ?", (row_id,))
+        self.conn.commit()
+
+    def age_pending_ack(self, row_id):
+        """Count one more consume pass against a pending ACK
+        and return its new pass count (the engine expires it
+        past its bound, uncounted - the same discipline as
+        pending receipts)."""
+        self.conn.execute(
+            "UPDATE pending_acks SET passes = passes + 1"
+            " WHERE id = ?", (row_id,))
+        self.conn.commit()
+        cur = self.conn.execute(
+            "SELECT passes FROM pending_acks WHERE id = ?",
+            (row_id,))
         row = cur.fetchone()
         return row["passes"] if row is not None else 0
 
