@@ -396,6 +396,86 @@ class GateSignalTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_r7m6_body_read_timeout_drops_cleanly(self):
+        # Round-7 R7-m6 (MINOR): round-6 n8 fixed the receiver
+        # body-read path (a read that misses the total deadline
+        # is caught and logged as a clean warning, dropping the
+        # connection, instead of the TimeoutError propagating
+        # out of do_POST as a handler traceback) but shipped
+        # with live-probe evidence only - no suite pin. This is
+        # the pin: a stalled normal-path body drops at the
+        # deadline WITH the warning logged, and the server
+        # keeps serving afterwards.
+        import socket
+        import time
+        st = self.make_store()
+        server = self._serve(receiver.make_handler(
+            st, REQUIRED, REGISTRATION, secret=SECRET))
+        try:
+            with mock.patch.object(receiver,
+                                   "DRAIN_TIMEOUT_SECONDS", 1):
+                sock = socket.create_connection(
+                    ("127.0.0.1", server.server_address[1]),
+                    timeout=10)
+                try:
+                    sock.sendall(
+                        b"POST /webhook HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Content-Length: 100\r\n\r\n"
+                        b"0123456789")
+                    sock.settimeout(8)
+                    started = time.monotonic()
+                    with self.assertLogs(
+                            "gate-signal.receiver",
+                            level="WARNING") as logs:
+                        try:
+                            data = sock.recv(4096)
+                        except (ConnectionResetError,
+                                BrokenPipeError):
+                            data = b""
+                        except socket.timeout:
+                            self.fail("stalled body read was not"
+                                      " bounded by the deadline")
+                    self.assertEqual(data, b"")
+                    self.assertLess(time.monotonic() - started, 6)
+                    self.assertTrue(any(
+                        "did not complete" in line
+                        for line in logs.output), logs.output)
+                finally:
+                    sock.close()
+            # The server survived the drop and still serves.
+            status = self._post(server, check_run_payload())
+            self.assertEqual(status, 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_r7m6_reply_resets_socket_timeout(self):
+        # Round-7 R7-m6 (MINOR), the other half of n8: _reply
+        # resets the socket timeout the body reads left at the
+        # deadline remainder, so a reply written just inside
+        # its deadline is not lost to the leftover timeout.
+        import io
+        st = self.make_store()
+        handler_class = receiver.make_handler(
+            st, REQUIRED, REGISTRATION, secret=SECRET)
+        handler = object.__new__(handler_class)
+        timeouts = []
+
+        class FakeConnection:
+            def settimeout(self, value):
+                timeouts.append(value)
+
+        handler.connection = FakeConnection()
+        handler.wfile = io.BytesIO()
+        handler.send_response = lambda code: None
+        handler.send_header = lambda *args: None
+        handler.end_headers = lambda: None
+        handler._reply(200, {"status": "created"})
+        self.assertEqual(timeouts,
+                         [receiver.DRAIN_TIMEOUT_SECONDS])
+        self.assertIn(b"created", handler.wfile.getvalue())
+
     def test_mh_app_id_range_validated(self):
         # Round-5 M-H (MAJOR): app_id got the type check but
         # not the range check the other id fields get - a
