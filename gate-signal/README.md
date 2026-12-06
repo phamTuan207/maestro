@@ -141,13 +141,29 @@ receiver never ticks.
   ruling 2026-12-06: non-final skip, bounded) and re-checked
   on every consume pass: it attests as soon as its delivery
   row exists, and expires uncounted when the incident's
-  ladder completes or after 20 consume passes
-  (`PENDING_RECEIPT_MAX_PASSES`). While pending it is not
+  ladder completes or when its pass count exceeds
+  `PENDING_RECEIPT_MAX_PASSES` (20). The creating pass is
+  the first counted pass, so the effective lifetime is 21
+  consume passes in total (round-8 S2-R8-2; round 7's "20
+  passes" phrasing understated it by the creating pass).
+  Attestation is checked before ladder-completion expiry
+  (round-8 S2-R8-1), and the re-check runs on every consume
+  pass, including one whose outbox file is missing
+  (round-8 RT8-3). While pending it is not
   proof - it satisfies no ACK gate and stamps no `sent_at`.
   The send-then-crash window (fix M-G) is why the hold
   exists: the bridge's legitimate receipt can precede the
   delivery row the crashed process never wrote, and the
   retry's re-send writes that row.
+- Bridge ACKs in the same window (round-8 RT8-1): an ACK
+  judged before any `sent_at` exists is not rejected for
+  good either - it is held PENDING under the same bounded
+  discipline (`PENDING_ACK_MAX_PASSES`, same counting, 21
+  passes effective) and re-judged after the pending receipts
+  on every consume pass. It is accepted only once both ACK
+  gate halves hold (`sent_at` stamped AND a receipt on
+  file), and expires uncounted at ladder completion or past
+  the bound.
 - A status green closes only its own provider's incidents
   (fix RB4); the bridge outbox is consumed entry-by-entry under a
   byte cursor, so one malformed line can no longer brick the

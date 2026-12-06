@@ -434,8 +434,10 @@ def _attest_pending_receipts(store, result):
     attested delivery row for its incident exists. It expires
     UNCOUNTED when the incident's ladder completes (no longer
     open, green, or superseded), when the incident is gone, or
-    after PENDING_RECEIPT_MAX_PASSES consume passes without
-    its delivery row. While pending it arms nothing: the ACK
+    when its pass count exceeds PENDING_RECEIPT_MAX_PASSES
+    without its delivery row (the creating pass counts, so
+    the effective lifetime is the bound plus one: 21 consume
+    passes - round-8 S2-R8-2). While pending it arms nothing: the ACK
     gate and the resend-skip read delivery rows only, and no
     sent_at is stamped from a pending receipt.
 
@@ -468,13 +470,16 @@ def _attest_pending_receipts(store, result):
                      " expired uncounted (incident %s)",
                      iid, "gone" if inc is None else "closed")
             continue
-        if store.age_pending_receipt(iid, at) \
-                > PENDING_RECEIPT_MAX_PASSES:
+        passes = store.age_pending_receipt(iid, at)
+        if passes > PENDING_RECEIPT_MAX_PASSES:
             store.drop_pending_receipt(iid, at)
             log.warning("bridge outbox: pending receipt for %s"
                         " expired uncounted after %d passes"
-                        " without a delivery row",
-                        iid, PENDING_RECEIPT_MAX_PASSES)
+                        " without a delivery row (bound %d;"
+                        " the creating pass counts, so the"
+                        " effective lifetime is %d passes)",
+                        iid, passes, PENDING_RECEIPT_MAX_PASSES,
+                        PENDING_RECEIPT_MAX_PASSES + 1)
 
 
 def _sent_at_missing(store, iid):
@@ -567,13 +572,17 @@ def _rejudge_pending_acks(store, result, registration=None):
             store.drop_pending_ack(row["id"])
         elif applied == "ack_rejected" \
                 and _ack_not_yet_final(store, iid, reason):
-            if store.age_pending_ack(row["id"]) \
-                    > PENDING_ACK_MAX_PASSES:
+            passes = store.age_pending_ack(row["id"])
+            if passes > PENDING_ACK_MAX_PASSES:
                 store.drop_pending_ack(row["id"])
                 log.warning("bridge outbox: pending ack for %s"
                             " expired uncounted after %d passes"
-                            " without both ACK-gate halves",
-                            iid, PENDING_ACK_MAX_PASSES)
+                            " without both ACK-gate halves"
+                            " (bound %d; the creating pass"
+                            " counts, so the effective lifetime"
+                            " is %d passes)",
+                            iid, passes, PENDING_ACK_MAX_PASSES,
+                            PENDING_ACK_MAX_PASSES + 1)
         elif applied == "ack_rejected":
             inc = store.get_incident(iid)
             if not (reason == "incident no longer open"

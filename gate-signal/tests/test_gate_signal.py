@@ -1488,6 +1488,14 @@ class GateSignalTest(unittest.TestCase):
         # uncounted - after PENDING_RECEIPT_MAX_PASSES consume
         # passes, or at the next re-check once the incident's
         # ladder completes - and never becomes a delivery row.
+        # Round-8 S2-R8-2 (assertion change, strengthening):
+        # the expiry boundary is pinned EXACTLY. The creating
+        # pass is the first counted pass, so the effective
+        # lifetime is the bound plus one: the receipt is still
+        # pending after 20 consume passes in total and is
+        # dropped at the 21st, when its pass count exceeds
+        # PENDING_RECEIPT_MAX_PASSES. (Round 7's pin only
+        # asserted it was gone within bound+2 passes.)
         st = self.make_store()
         result = receiver.ingest(st, make_event(), REQUIRED,
                                  REGISTRATION, now=T0)
@@ -1499,9 +1507,15 @@ class GateSignalTest(unittest.TestCase):
         engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(len(st.list_pending_receipts()), 1)
         total = 0
-        for _ in range(engine_mod.PENDING_RECEIPT_MAX_PASSES + 2):
+        for _ in range(engine_mod.PENDING_RECEIPT_MAX_PASSES - 1):
             total += engine_mod.consume_bridge_outbox(
                 st, outbox)["receipts"]
+        # 20 consume passes in total: still pending, uncounted.
+        self.assertEqual(total, 0)
+        self.assertEqual(len(st.list_pending_receipts()), 1)
+        # The 21st pass drops it, still uncounted.
+        total += engine_mod.consume_bridge_outbox(
+            st, outbox)["receipts"]
         self.assertEqual(total, 0)
         self.assertEqual(st.list_pending_receipts(), [])
         self.assertFalse(st.delivery_exists(iid, "receipt"))
