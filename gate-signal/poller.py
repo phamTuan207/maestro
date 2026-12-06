@@ -65,18 +65,55 @@ WINDOW_SECONDS = 3600
 GLOBAL_REMAINING_FLOOR = 500
 BATCH_PROJECTION = 3
 MAX_CYCLE_SECONDS = 600
+REMAINING_TTL_SECONDS = 600
 
 
 def budget_state(store, now, projected=0):
     """'ok', 'restricted' or 'stop' for the sliding 60-minute window
-    over charged requests (ruling 2026-12-06)."""
+    over charged requests (ruling 2026-12-06).
+
+    Fix RB5 (round 2): the X-RateLimit-Remaining reading carries a
+    timestamp (ratelimit:remaining_at, written by GitHubClient) and
+    goes stale after REMAINING_TTL_SECONDS. The old code trusted it
+    forever: in stop mode the cycle issued zero requests, so the
+    cursor never refreshed and the guard latched in stop
+    permanently, even after the hourly quota reset. A stale reading
+    is treated as unknown - the next cycle's requests refresh it -
+    and the latch is logged loudly when it engages and releases."""
     remaining = store.get_cursor("ratelimit:remaining")
     if remaining is not None:
         try:
-            if int(remaining) < GLOBAL_REMAINING_FLOOR:
-                return "stop"
+            value = int(remaining)
         except ValueError:
-            pass
+            value = None
+        if value is not None:
+            at = store.get_cursor("ratelimit:remaining_at")
+            if at is None:
+                # A reading seeded before the timestamp existed:
+                # start its TTL now instead of trusting it forever.
+                store.set_cursor("ratelimit:remaining_at", now)
+                at = now
+            try:
+                age = (store_mod.parse_ts(now)
+                       - store_mod.parse_ts(at)).total_seconds()
+            except ValueError:
+                age = REMAINING_TTL_SECONDS + 1
+            if age <= REMAINING_TTL_SECONDS \
+                    and value < GLOBAL_REMAINING_FLOOR:
+                if store.get_cursor("ratelimit:floor_stop") != "1":
+                    store.set_cursor("ratelimit:floor_stop", "1")
+                    log.warning(
+                        "budget guard: X-RateLimit-Remaining %s"
+                        " below floor %s; hard stop engaged"
+                        " (reading re-probed after %ss)",
+                        value, GLOBAL_REMAINING_FLOOR,
+                        REMAINING_TTL_SECONDS)
+                return "stop"
+            if value >= GLOBAL_REMAINING_FLOOR \
+                    and store.get_cursor("ratelimit:floor_stop") == "1":
+                store.set_cursor("ratelimit:floor_stop", "0")
+                log.warning("budget guard: remaining recovered to"
+                            " %s; hard stop released", value)
     since = store_mod.fmt_ts(
         store_mod.parse_ts(now) - timedelta(seconds=WINDOW_SECONDS))
     count = store.count_requests_since(since)
@@ -137,6 +174,10 @@ class GitHubClient:
             if remaining is not None:
                 self.store.set_cursor("ratelimit:remaining",
                                       str(remaining))
+                # Fix RB5: the reading's timestamp; budget_state
+                # treats readings older than the TTL as unknown.
+                self.store.set_cursor("ratelimit:remaining_at",
+                                      store_mod.now_ts())
         if status != 304:
             self.store.log_request()
         return status, data, new_etag, dict(headers or {})

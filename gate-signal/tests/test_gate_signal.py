@@ -872,6 +872,33 @@ class GateSignalTest(unittest.TestCase):
         st.set_cursor("ratelimit:remaining", "400")
         self.assertEqual(poller.budget_state(st, T0), "stop")
 
+    def test_rb5_remaining_floor_reprobes_after_ttl(self):
+        # Round-2 RB5 (Seat 2 P4): a below-floor remaining reading
+        # used to latch the guard in stop forever - in stop mode
+        # the cycle issued zero requests, so the cursor never
+        # refreshed, even after the quota window reset. The reading
+        # now goes stale after the TTL and the guard re-probes.
+        st = self.make_store()
+        st.set_cursor("ratelimit:remaining", "400")
+        st.set_cursor("ratelimit:remaining_at", T0)
+        self.assertEqual(poller.budget_state(st, T0), "stop")
+        self.assertEqual(poller.budget_state(st, ts(700)), "ok")
+        # Cycle level: a stale below-floor reading does not blind
+        # the cycle; it observes and creates as usual.
+        st2 = self.make_store("reprobe.db")
+        st2.set_cursor("ratelimit:remaining", "100")
+        st2.set_cursor("ratelimit:remaining_at", ts(-700))
+        failure = {"id": 501, "context": "arch-guard",
+                   "state": "failure", "updated_at": T0,
+                   "target_url": "https://example.com/1"}
+        client = FakeClient(repo_routes([pr_obj(1372)],
+                                        statuses=[failure]))
+        summary = poller.poll_cycle(
+            st2, client, [{"id": REPO_ID, "full_name": REPO}], T0,
+            REGISTRATION)
+        self.assertGreater(summary["requests"], 0)
+        self.assertEqual(summary["created"], 1)
+
     def test_m3_stop_mode_checks_open_red_only(self):
         # Fix M3: at the hard cap the cycle degrades to open-red-only
         # over the persisted PR list instead of going blind.
