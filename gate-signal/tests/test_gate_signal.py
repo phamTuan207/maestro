@@ -1191,6 +1191,129 @@ class GateSignalTest(unittest.TestCase):
                                   "acks_rejected": 0})
         self.assertEqual(st.get_incident(iid)["status"], "acked")
 
+    def test_s2r71_deferred_ack_survives_early_stop(self):
+        # Round-7 S2-R7-1 (MAJOR), variant (a): ACK (deferred,
+        # no receipt yet) / receipt / a second incident's ACK
+        # whose record_ack fails transiently ONCE. Round 6
+        # skipped the re-judge when the pass stopped early, but
+        # the cursor had already passed the deferred ACK's
+        # line: the ACK was counted in NO pass and never
+        # re-read - a genuine ACK lost silently, worse than
+        # round 5's counted rejection. The cursor now rolls
+        # back to the earliest deferred ACK line, so the next
+        # pass re-judges it.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        iid = inc["id"]
+        second = receiver.ingest(st, make_event(run_id=777),
+                                 REQUIRED, REGISTRATION, now=T0)
+        self.assertEqual(second["status"], "created")
+        engine_mod.Engine(st, sender=lambda action: None).tick(T0)
+        iid2 = second["incident"]["id"]
+        ack_line = json.dumps(
+            {"type": "ack", "incident_id": iid,
+             "text": "ACK " + iid, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)})
+        receipt_line = json.dumps(
+            {"type": "receipt", "incident_id": iid,
+             "at": ts(10)})
+        ack2_line = json.dumps(
+            {"type": "ack", "incident_id": iid2,
+             "text": "ACK " + iid2, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)})
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(ack_line + "\n" + receipt_line + "\n"
+                          + ack2_line + "\n", encoding="utf-8")
+        real_ack = st.record_ack
+        calls = {"n": 0}
+
+        def flaky_ack(ack_iid, **kwargs):
+            if ack_iid == iid2:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise sqlite3.OperationalError(
+                        "database is locked")
+            return real_ack(ack_iid, **kwargs)
+
+        st.record_ack = flaky_ack
+        try:
+            first = engine_mod.consume_bridge_outbox(st, outbox)
+        finally:
+            st.record_ack = real_ack
+        # Pass 1: the receipt landed, neither ACK resolved, and
+        # the deferred ACK was NOT counted as rejected.
+        self.assertEqual(first, {"acks": 0, "receipts": 1,
+                                 "acks_rejected": 0})
+        self.assertEqual(st.get_incident(iid)["status"], "open")
+        self.assertTrue(st.delivery_exists(iid, "receipt"))
+        # Pass 2: the deferred ACK is re-read and accepted; the
+        # second incident's ACK (never receipted) is rejected
+        # and counted exactly once. (The re-read receipt line's
+        # summary counting is R7-m3's pin, not this one's.)
+        second_result = engine_mod.consume_bridge_outbox(
+            st, outbox)
+        self.assertEqual(second_result["acks"], 1)
+        self.assertEqual(second_result["acks_rejected"], 1)
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
+
+    def test_s2r71_deferred_ack_survives_tail_transient(self):
+        # Round-7 S2-R7-1 (MAJOR), variant (b): the ACK's
+        # receipt is the unterminated TAIL line and its
+        # record_delivery fails transiently ONCE. Round 6's
+        # tail path did not set `stopped`, so the deferred ACK
+        # was re-judged immediately - before its receipt had
+        # landed - and the rejection counted final; the next
+        # pass recorded the receipt but the ACK line was behind
+        # the cursor. A transient tail failure now holds the
+        # cursor at the deferred ACK line like any other stop.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        iid = inc["id"]
+        ack_line = json.dumps(
+            {"type": "ack", "incident_id": iid,
+             "text": "ACK " + iid, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)})
+        receipt_line = json.dumps(
+            {"type": "receipt", "incident_id": iid,
+             "at": ts(10)})
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        # ACK line terminated; the receipt is the tail.
+        outbox.write_text(ack_line + "\n" + receipt_line,
+                          encoding="utf-8")
+        real_delivery = st.record_delivery
+        calls = {"n": 0}
+
+        def flaky_delivery(d_iid, kind, at, detail=None):
+            if kind == "receipt":
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise sqlite3.OperationalError(
+                        "database is locked")
+            return real_delivery(d_iid, kind, at, detail)
+
+        st.record_delivery = flaky_delivery
+        try:
+            first = engine_mod.consume_bridge_outbox(st, outbox)
+        finally:
+            st.record_delivery = real_delivery
+        # Pass 1: nothing resolved and the deferred ACK was NOT
+        # judged-and-rejected ahead of its receipt.
+        self.assertEqual(first, {"acks": 0, "receipts": 0,
+                                 "acks_rejected": 0})
+        self.assertEqual(st.get_incident(iid)["status"], "open")
+        self.assertFalse(st.delivery_exists(iid, "receipt"))
+        # Pass 2: the tail receipt lands and the re-read ACK is
+        # accepted.
+        second_result = engine_mod.consume_bridge_outbox(
+            st, outbox)
+        self.assertEqual(second_result["acks"], 1)
+        self.assertEqual(second_result["receipts"], 1)
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
+        self.assertTrue(st.delivery_exists(iid, "receipt"))
+
     def test_n4_slug_collision_keeps_both_reds(self):
         # Round-6 N4 (MAJOR): two distinct check names that
         # slugify identically ("Arch Guard!" and "arch-guard")

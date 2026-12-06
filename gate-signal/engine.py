@@ -409,6 +409,16 @@ def consume_bridge_outbox(store, path, registration=None):
     pass and re-judged after all receipts in the pass are on
     file, so an ACK line that precedes its receipt line in the
     same file is not permanently lost.
+
+    Round-7 S2-R7-1: the deferral holds only on a COMPLETED
+    pass. When the pass stops early (a transient failure on a
+    later entry) or the tail entry fails transiently, the
+    cursor is rolled back to the earliest deferred ACK line
+    instead of abandoning the deferrals - round 6 skipped the
+    re-judge on an early stop with the cursor already past the
+    ACK line (counted in no pass, never re-read), and ran the
+    re-judge after a transient tail failure, rejecting the ACK
+    before its tail receipt had landed.
     """
     result = {"acks": 0, "receipts": 0, "acks_rejected": 0}
     path = Path(path)
@@ -521,6 +531,7 @@ def consume_bridge_outbox(store, path, registration=None):
             break
         consumed = line_end
     new_offset = offset + consumed
+    tail_stopped = False
     if tail and not stopped:
         # Round-5 minor: the torn final line used to be held
         # until the NEXT line arrived - for a quiet bridge that
@@ -535,10 +546,35 @@ def consume_bridge_outbox(store, path, registration=None):
                 tail.decode("utf-8", "replace").strip())
         except ValueError:
             entry = None
-        if isinstance(entry, dict) and apply_entry(
-                entry, allow_defer=False):
-            new_offset = len(raw)
-    if deferred_acks and not stopped:
+        if isinstance(entry, dict):
+            if apply_entry(entry, allow_defer=False):
+                new_offset = len(raw)
+            else:
+                # Round-7 S2-R7-1: a transient tail failure did
+                # not set `stopped`, so the deferred re-judge
+                # below ran anyway - before the tail receipt the
+                # ACK was waiting for had been recorded - and
+                # the rejection was counted final. A transient
+                # tail failure now counts as a stop for the
+                # re-judge (the tail itself stays unconsumed:
+                # new_offset was not advanced past it).
+                tail_stopped = True
+    if deferred_acks and (stopped or tail_stopped):
+        # Round-7 S2-R7-1: the pass did not complete - a later
+        # entry stopped it, or the tail entry failed
+        # transiently. Round 6 abandoned the deferrals in both
+        # shapes: on an early stop the re-judge never ran and
+        # the cursor had already passed the ACK lines, so a
+        # genuine ACK was counted in NO pass and never re-read;
+        # on a tail failure the re-judge ran and rejected the
+        # ACK before its receipt landed. Hold the cursor at the
+        # earliest deferred ACK line instead: the remainder of
+        # the pass is re-read next consume, where the ACK
+        # defers and re-judges again. Replays are safe: receipt
+        # rows are deduped at the store and ACKs are first-wins.
+        new_offset = offset + min(
+            line_start for _entry, line_start in deferred_acks)
+    elif deferred_acks:
         # Round-6 N3: re-judge the deferred ACKs now that every
         # receipt in this pass (including a complete tail line)
         # is on file. A transient failure here rolls the cursor
