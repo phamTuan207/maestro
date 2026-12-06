@@ -2288,6 +2288,163 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID),
                          ts(300))
 
+    def test_b1_failed_closed_walk_persists_no_etags(self):
+        # Round-5 B1 (BLOCKING, round-4 M1 regression): the
+        # closed walk returned the ETags of the pages fetched
+        # before a failure, the caller persisted them, and the
+        # next cycle 304ed on exactly those pages and ended
+        # "complete" - the closed red on the failed page was
+        # never reconciled. A failed walk now returns no ETags.
+        st = self.make_store()
+        closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
+                      "&direction=desc&per_page=100" % (API, REPO))
+        page2 = closed_url + "&page=2"
+        routes = repo_routes([pr_obj(1372)])
+        routes[closed_url] = (200, [], None)
+        client = FakeClient(routes)
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID),
+                         T0)
+        # Cycle 2: page 1 carries a closed red PR and an ETag;
+        # page 2 fails outright.
+        cr = check_run_payload()["check_run"]
+        routes = repo_routes([pr_obj(1372)], crs=[cr])
+        routes[closed_url] = (
+            200, [{"number": 6001, "head": {"sha": SHA},
+                   "base": {"ref": "main"}, "updated_at": ts(50)}],
+            "E1", {"Link": '<%s>; rel="next"' % page2})
+        routes[page2] = (500, None, None)
+        client = FakeClient(routes)
+        poller.poll_cycle(st, client, repos, ts(100), REGISTRATION)
+        self.assertIsNone(st.get_cursor("etag:" + closed_url))
+        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID),
+                         T0)
+        self.assertFalse(st.has_open_incident(REPO_ID, 6001))
+        # Cycle 3: the walk is healthy; the red is reconciled
+        # because page 1 is really fetched again (no stored
+        # ETag to 304 against).
+        routes[page2] = (200, [], None)
+        client = FakeClient(routes)
+        poller.poll_cycle(st, client, repos, ts(200), REGISTRATION)
+        self.assertIn(closed_url, client.fetched)
+        self.assertTrue(st.has_open_incident(REPO_ID, 6001))
+
+    def test_b2_transient_closed_failure_not_stranded(self):
+        # Round-5 B2 (BLOCKING): a transient per-PR failure on
+        # a closed PR used to strand it forever: the walk had
+        # succeeded, so last_poll advanced past the PR's
+        # updated_at and its page ETag persisted, and no later
+        # cycle ever offered it again. The cursor now stops at
+        # the failed PR and the cycle's closed ETags are
+        # dropped, so the next cycle retries it.
+        st = self.make_store()
+        sha2 = "f" * 40
+        closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
+                      "&direction=desc&per_page=100" % (API, REPO))
+        routes = repo_routes([pr_obj(1372)])
+        routes[closed_url] = (200, [], None)
+        client = FakeClient(routes)
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID),
+                         T0)
+        cr_url2 = ("%s/repos/%s/commits/%s/check-runs?per_page=100"
+                   % (API, REPO, sha2))
+        routes[closed_url] = (
+            200, [{"number": 6001, "head": {"sha": sha2},
+                   "base": {"ref": "main"}, "updated_at": ts(50)}],
+            "E9")
+        routes[cr_url2] = (500, None, None)  # transient failure
+        routes["%s/repos/%s/actions/runs?head_sha=%s&per_page=100"
+               % (API, REPO, sha2)] = \
+            (200, {"workflow_runs": []}, None)
+        routes["%s/repos/%s/commits/%s/status" % (API, REPO, sha2)] \
+            = (200, {"statuses": []}, None)
+        client = FakeClient(routes)
+        summary = poller.poll_cycle(st, client, repos, ts(100),
+                                    REGISTRATION)
+        self.assertEqual(summary["failed_prs"], 1)
+        self.assertEqual(st.get_cursor("last_poll:%s" % REPO_ID),
+                         ts(50))
+        self.assertIsNone(st.get_cursor("etag:" + closed_url))
+        self.assertFalse(st.has_open_incident(REPO_ID, 6001))
+        # Next cycle, healthy: the PR is offered again and its
+        # red is recorded.
+        cr = dict(check_run_payload()["check_run"], head_sha=sha2)
+        routes[cr_url2] = (200, {"check_runs": [cr]}, None)
+        client = FakeClient(routes)
+        poller.poll_cycle(st, client, repos, ts(200), REGISTRATION)
+        self.assertTrue(st.has_open_incident(REPO_ID, 6001))
+
+    def test_md_304_page_without_link_pages_onward(self):
+        # Round-5 M-D (MAJOR): a 304 page used to end the
+        # closed walk as complete - but GitHub sends no Link
+        # header on a 304 (verified live 2026-12-06), so the
+        # walk "finished" without ever looking at later pages
+        # and last_poll advanced past them. The walk now pages
+        # onward with a constructed next-page URL.
+        st = self.make_store()
+        closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
+                      "&direction=desc&per_page=100" % (API, REPO))
+        page2 = closed_url + "&page=2"
+        routes = repo_routes([pr_obj(1372)])
+        routes[closed_url] = (
+            200, [{"number": 6001, "head": {"sha": SHA},
+                   "base": {"ref": "main"}, "updated_at": T0}], "E1")
+        client = FakeClient(routes)
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+        self.assertEqual(st.get_cursor("etag:" + closed_url), "E1")
+        # Cycle 2: page 1 is unchanged (304, no Link header -
+        # FakeClient models exactly that); page 2 carries a
+        # freshly closed red the walk must still reach.
+        cr = check_run_payload()["check_run"]
+        routes = repo_routes([pr_obj(1372)], crs=[cr])
+        routes[closed_url] = (
+            200, [{"number": 6001, "head": {"sha": SHA},
+                   "base": {"ref": "main"}, "updated_at": T0}], "E1")
+        routes[page2] = (
+            200, [{"number": 6002, "head": {"sha": SHA},
+                   "base": {"ref": "main"}, "updated_at": ts(10)}],
+            None)
+        client = FakeClient(routes)
+        poller.poll_cycle(st, client, repos, ts(100), REGISTRATION)
+        self.assertIn(page2, client.fetched)
+        self.assertTrue(st.has_open_incident(REPO_ID, 6002))
+
+    def test_mj_requests_cap_exit_is_truncated(self):
+        # Round-5 M-J (MAJOR): a closed walk cut by the
+        # requests cap used to report ok=True, truncated=False,
+        # so last_poll jumped to now past unvisited pages. The
+        # exit is now reported as truncated, and a truncated
+        # walk that visited no timestamped page leaves the
+        # cursor untouched.
+        class Endless304Client(FakeClient):
+            def get(self, url, etag=None):
+                if "state=closed" in url:
+                    self.calls += 1
+                    self.fetched.append(url)
+                    nxt = poller._constructed_next_page(url)
+                    return 304, None, "E", {
+                        "Link": '<%s>; rel="next"' % nxt}
+                return super().get(url, etag)
+
+        st = self.make_store()
+        closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
+                      "&direction=desc&per_page=100" % (API, REPO))
+        client = Endless304Client({})
+        walk = poller._fetch_closed_pages(st, client, closed_url,
+                                          None, T0)
+        self.assertTrue(walk["ok"])
+        self.assertTrue(walk["truncated"])
+        self.assertEqual(client.calls, poller.CLOSED_MAX_REQUESTS)
+        client = Endless304Client(repo_routes([pr_obj(1372)]))
+        poller.poll_cycle(st, client,
+                          [{"id": REPO_ID, "full_name": REPO}], T0,
+                          REGISTRATION)
+        self.assertIsNone(st.get_cursor("last_poll:%s" % REPO_ID))
+
     def test_minor_fractional_timestamps_compare_as_datetimes(self):
         # Round-4 minor: the closed-walk stop rule and filter
         # compared timestamps as strings; a fractional-second

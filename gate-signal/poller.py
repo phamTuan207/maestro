@@ -69,6 +69,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -546,6 +547,36 @@ def _at_or_after(text, dt):
     return parsed is not None and parsed >= dt
 
 
+def _constructed_next_page(url):
+    """The next page URL for a paginated list URL (fix M-D,
+    round 5). GitHub sends no Link header on a 304 response
+    (verified live against api.github.com on 2026-12-06: the
+    conditional GET answered 304 with an ETag and rate-limit
+    headers only), so after a 304 the walk constructs the next
+    page from the current URL instead of trusting the missing
+    header. Returns None when the URL carries a page parameter
+    that does not parse."""
+    parts = urllib.parse.urlsplit(url)
+    pairs = urllib.parse.parse_qsl(parts.query)
+    out = []
+    seen = False
+    for key, value in pairs:
+        if key == "page":
+            seen = True
+            try:
+                page = int(value)
+            except ValueError:
+                return None
+            out.append((key, str(page + 1)))
+        else:
+            out.append((key, value))
+    if not seen:
+        out.append(("page", "2"))
+    return urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, parts.path,
+         urllib.parse.urlencode(out), parts.fragment))
+
+
 def _fetch_closed_pages(store, client, url, last_poll, now=None):
     """Bounded closed-PR walk (coordinator ruling 2026-12-06, fix
     round 3 - replaces the round-2 M-H bound).
@@ -575,18 +606,35 @@ def _fetch_closed_pages(store, client, url, last_poll, now=None):
       page budget, and the walk follows its next link when the
       response offers one.
 
+    Round-5 hardening (fixes B1, M-D, M-J):
+    - A failed or cap-gated walk returns NO etags. The round-4
+      walk handed back the pages fetched before the failure;
+      the caller persisted them, the next cycle's conditional
+      GET 304ed on exactly those pages, and the walk ended
+      "complete" without ever re-fetching the page the red sat
+      on - the closed red was never reconciled.
+    - A 304 carries no items and (verified live, see
+      _constructed_next_page) no Link header, so it cannot
+      prove the list ends here. The walk pages onward with a
+      constructed next-page URL; only a 200 page can end it.
+    - Leaving the loop with pages still on offer (the requests
+      cap, or a next page that cannot be constructed) is a
+      truncation, never a complete walk, so the caller's
+      cursor does not jump past unvisited pages.
+
     Returns a dict: ok (False on a failed page or a refused
     gate - the caller then skips closed reconciliation AND
     leaves last_poll untouched, fix M2), items, etags,
-    truncated (the page cap stopped the walk while more pages
-    were on offer), oldest (the oldest updated_at visited -
-    the fix M3 cursor candidate)."""
+    truncated (the walk stopped while more pages were on
+    offer), oldest (the oldest updated_at visited - the fix
+    M3 cursor candidate)."""
     result = {"ok": False, "items": None, "etags": {},
               "truncated": False, "oldest": None}
     items = []
     current = url
     fetched = 0
     requests = 0
+    exhausted = False  # a 200 page proved the list ended
     last_poll_dt = store_mod._parse_iso(last_poll) if last_poll \
         else None
     while current and fetched < CLOSED_MAX_PAGES \
@@ -594,14 +642,22 @@ def _fetch_closed_pages(store, client, url, last_poll, now=None):
         if _cap_reached(store, now):
             log.warning("budget hard cap reached; closed-PR walk"
                         " stopped at %s", current)
+            result["etags"] = {}
             return result
         status, data, etag, headers = client.get(
             current, store.get_cursor("etag:" + current))
         requests += 1
         if status == 304:
-            current = _next_link(headers)
+            nxt = _next_link(headers) \
+                or _constructed_next_page(current)
+            if nxt is None:
+                result["truncated"] = True
+                current = None
+            else:
+                current = nxt
             continue
         if status != 200 or not isinstance(data, list):
+            result["etags"] = {}
             return result
         if etag:
             result["etags"][current] = etag
@@ -610,16 +666,24 @@ def _fetch_closed_pages(store, client, url, last_poll, now=None):
         if last_poll_dt is not None and data and all(
                 _updated_before(pr, last_poll_dt) for pr in data):
             current = None  # a full page older than the cursor
+            exhausted = True
         else:
             current = _next_link(headers)
-            if current and fetched >= CLOSED_MAX_PAGES:
+            if current is None:
+                exhausted = True
+            elif fetched >= CLOSED_MAX_PAGES:
                 result["truncated"] = True
+    if not exhausted:
+        result["truncated"] = True
     result["ok"] = True
     result["items"] = items
     stamps = [pr.get("updated_at") for pr in items
-              if isinstance(pr, dict) and pr.get("updated_at")]
+              if isinstance(pr, dict)
+              and store_mod._parse_iso(pr.get("updated_at") or "")
+              is not None]
     if stamps:
-        result["oldest"] = min(stamps)
+        result["oldest"] = min(
+            stamps, key=lambda s: store_mod._parse_iso(s))
     return result
 
 
@@ -739,6 +803,8 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
         repo_view = {"id": repo["id"], "full_name": full}
         pulls_etags = {}
         closed_etags = {}
+        closed_offered = {}
+        last_poll_dt = None
         new_last_poll = None  # fix M2: set only on a completed walk
         if summary["budget"] == "stop":
             # Stop mode spends nothing on list fetches; it degrades
@@ -806,6 +872,8 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                             or _at_or_after(view.get("updated_at"),
                                             last_poll_dt):
                         views.append(view)
+                        closed_offered[view["number"]] = \
+                            view.get("updated_at")
             # Fix M2/M3 (round 4): last_poll means "closed PRs
             # updated after this were reconciled", so it advances
             # ONLY when the closed walk actually ran successfully
@@ -815,17 +883,26 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
             # When the walk truncated at the page cap, the cursor
             # advances only to the oldest updated_at actually
             # visited, so the unvisited tail stays ahead of the
-            # cursor and is re-walked as the churn subsides.
+            # cursor and is re-walked as the churn subsides. A
+            # truncated walk that visited no timestamped page at
+            # all (round 5, fix M-J: an all-304 walk cut by the
+            # requests cap) leaves the cursor untouched.
             if walk["ok"]:
-                if walk["truncated"] and walk["oldest"]:
-                    if last_poll is None \
-                            or walk["oldest"] > last_poll:
-                        new_last_poll = walk["oldest"]
-                    else:
-                        new_last_poll = last_poll
+                if walk["truncated"]:
+                    if walk["oldest"]:
+                        oldest_dt = store_mod._parse_iso(
+                            walk["oldest"])
+                        if last_poll_dt is None \
+                                or (oldest_dt is not None
+                                    and oldest_dt > last_poll_dt):
+                            new_last_poll = walk["oldest"]
+                        else:
+                            new_last_poll = last_poll
                 else:
                     new_last_poll = now
+        closed_failed_floor = None  # fix B2 (round 5), below
         for pr in views:
+            failed_before = summary["failed_prs"]
             try:
                 _process_pr(store, client, repo, repo_view, pr, now,
                             registration, summary)
@@ -839,6 +916,33 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                               pr.get("number")
                               if isinstance(pr, dict) else pr, full)
                 summary["failed_prs"] += 1
+            if summary["failed_prs"] > failed_before \
+                    and isinstance(pr, dict) \
+                    and pr.get("number") in closed_offered:
+                stamp = store_mod._parse_iso(
+                    closed_offered[pr["number"]] or "")
+                if stamp is not None and (
+                        closed_failed_floor is None
+                        or stamp < closed_failed_floor):
+                    closed_failed_floor = stamp
+        if closed_failed_floor is not None:
+            # Fix B2 (round 5): a transient per-PR failure on a
+            # closed PR used to strand it permanently - the walk
+            # had succeeded, so last_poll advanced past the PR's
+            # updated_at and its page ETag persisted, and no later
+            # cycle ever offered it again. The cursor now stops
+            # at the earliest failed closed PR, and this cycle's
+            # closed ETags are dropped, so the next cycle
+            # re-fetches the pages and retries the PR.
+            closed_etags = {}
+            if new_last_poll is not None:
+                floor_dt = closed_failed_floor
+                if last_poll_dt is not None \
+                        and floor_dt < last_poll_dt:
+                    floor_dt = last_poll_dt
+                new_dt = store_mod._parse_iso(new_last_poll)
+                if new_dt is not None and floor_dt < new_dt:
+                    new_last_poll = store_mod.fmt_ts(floor_dt)
         _persist_etags(store, pulls_etags, now)
         _persist_etags(store, closed_etags, now)
         if new_last_poll is not None:
