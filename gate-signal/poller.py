@@ -323,6 +323,27 @@ def _persist_etags(store, etags):
         store.set_cursor("etag:" + url, etag)
 
 
+def _cached_views(store, repo_id):
+    """Fix M-I (round 2): a corrupt cached PR-list cursor used to
+    raise out of poll_cycle on every cycle until the DB was
+    repaired by hand. A bad value now degrades to an empty view
+    list (the next full fetch repopulates it)."""
+    raw = store.get_cursor("prs:%s" % repo_id)
+    if not raw:
+        return []
+    try:
+        views = json.loads(raw)
+    except ValueError:
+        log.warning("corrupt prs cursor for repo %s; ignoring",
+                    repo_id)
+        return []
+    if not isinstance(views, list):
+        log.warning("non-list prs cursor for repo %s; ignoring",
+                    repo_id)
+        return []
+    return views
+
+
 def _pr_view(pr):
     return {"number": pr["number"], "sha": pr["head"]["sha"],
             "base": pr["base"]["ref"], "updated_at": pr.get("updated_at")}
@@ -436,8 +457,7 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
         if summary["budget"] == "stop":
             # Stop mode spends nothing on list fetches; it degrades
             # to open-red-only checking over the persisted PR list.
-            cached = store.get_cursor("prs:%s" % repo["id"])
-            views = json.loads(cached) if cached else []
+            views = _cached_views(store, repo["id"])
         else:
             ok, prs, pulls_etags = _fetch_pages(
                 store, client, "%s/repos/%s/pulls?state=open&per_page=100"
@@ -448,8 +468,7 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
             else:
                 # Fix B1: a 304 (or a failed list fetch) never skips
                 # the repo; reconcile the persisted PR list instead.
-                cached = store.get_cursor("prs:%s" % repo["id"])
-                views = json.loads(cached) if cached else []
+                views = _cached_views(store, repo["id"])
                 if ok and prs is None and not views:
                     # Legacy state (pre-fix databases): an ETag was
                     # persisted but the PR list never was, so a 304

@@ -1143,6 +1143,30 @@ class GateSignalTest(unittest.TestCase):
         self.assertIn(closed_url + "&since=" + T0, client.fetched)
         self.assertEqual(st.get_cursor("pr_sha:%s:3001" % REPO_ID), SHA)
 
+    def test_mi_corrupt_prs_cursor_degrades(self):
+        # Round-2 M-I: a corrupt cached PR-list cursor used to crash
+        # poll_cycle on every cycle. It now degrades: the stop-mode
+        # recheck treats the cache as empty and the open-list 304
+        # fallback yields no views instead of raising.
+        st = self.make_store()
+        st.set_cursor("prs:%s" % REPO_ID, "{not json")
+        st.set_cursor("ratelimit:remaining", "100")
+        client = FakeClient(repo_routes([pr_obj(1372)]))
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        result = poller.poll_cycle(st, client, repos, T0,
+                                   REGISTRATION)
+        self.assertEqual(result["budget"], "stop")
+        st2 = self.make_store("mi2")
+        st2.set_cursor("prs:%s" % REPO_ID, "42")
+        routes = repo_routes([pr_obj(1372)])
+        pulls_url = ("%s/repos/%s/pulls?state=open&per_page=100"
+                     % (API, REPO))
+        routes[pulls_url] = (304, None, None)
+        client2 = FakeClient(routes)
+        result2 = poller.poll_cycle(st2, client2, repos, T0,
+                                    REGISTRATION)
+        self.assertEqual(result2["requests"], 3)
+
     def test_m19_slow_cycle_opens_investigation(self):
         # Fix M19: a cycle that cannot finish in 10 minutes opens an
         # investigation with the missing hour range.
