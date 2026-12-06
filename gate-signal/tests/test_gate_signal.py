@@ -788,6 +788,94 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(via_map["status"], "created")
         self.assertIsNone(via_map["incident"]["author"])
 
+    def test_m4_registration_reresolves_at_delivery(self):
+        # Round-3 M4 (ruling 2026-12-06): registration used to be
+        # consulted exactly once, at insert - an incident created
+        # while unregistered stayed undeliverable forever even
+        # after the map appeared. The engine now re-resolves at
+        # tick (delivery) time: the late registration heals it.
+        st = self.make_store()
+        result = receiver.ingest(
+            st, make_event(), REQUIRED,
+            registration_mod.NullRegistrationSource(), now=T0)
+        self.assertEqual(result["status"], "created")
+        iid = result["incident"]["id"]
+        sent = []
+        eng = engine_mod.Engine(
+            st, sender=sent.append,
+            registration=registration_mod.MappingRegistrationSource(
+                REGISTRATION))
+        actions = eng.tick(T0)
+        self.assertEqual([a["kind"] for a in actions], ["send"])
+        self.assertEqual(actions[0]["target_chat"], "momo-main")
+        inc = st.get_incident(iid)
+        self.assertEqual(inc["author"], "momo")
+        self.assertEqual(inc["target_chat"], "momo-main")
+        self.assertEqual(inc["sent_at"], T0)
+
+    def test_m4_reassignment_revokes_former_author(self):
+        # Round-3 M4: after a reassignment, ACK power follows the
+        # CURRENT registration. Intake re-resolves before judging
+        # the ACK: the former author's ACK is rejected, the new
+        # author's is accepted.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "ack", "incident_id": inc["id"],
+             "text": "ACK " + inc["id"], "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)}) + "\n", encoding="utf-8")
+        reassigned = registration_mod.MappingRegistrationSource(
+            {(REPO_ID, 1372): {"author": "mallory",
+                               "target_chat": "mallory-main"}})
+        result = engine_mod.consume_bridge_outbox(
+            st, outbox, registration=reassigned)
+        self.assertEqual(result["acks"], 1)
+        after = st.get_incident(inc["id"])
+        self.assertEqual(after["author"], "mallory")
+        self.assertEqual(after["status"], "open")
+        self.assertIsNone(after["owner_ack_at"])
+        accepted, reason = st.record_ack(
+            inc["id"], text="ACK " + inc["id"],
+            chat_id="mallory-main", sender_id="mallory",
+            sender_verified=True, msg_ts=ts(50))
+        self.assertTrue(accepted, reason)
+
+    def test_m5_blank_chat_targets_undeliverable(self):
+        # Round-3 M5: an empty-string chat target (a set-but-empty
+        # env var, or a blank registration entry) used to count as
+        # deliverable - the stage "sent" to "" and stamped a false
+        # sent_at. Blank is unset everywhere.
+        st = self.make_store()
+        result = receiver.ingest(
+            st, make_event(), REQUIRED,
+            {(REPO_ID, 1372): {"author": "momo", "target_chat": "  "}},
+            now=T0)
+        self.assertEqual(result["status"], "created")
+        self.assertIsNone(result["incident"]["target_chat"])
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append,
+                                coordinator_chat="",
+                                oncall_chat="")
+        self.assertIsNone(eng.coordinator_chat)
+        self.assertEqual(eng.tick(T0), [])
+        self.assertEqual(sent, [])
+        # Escalation chats blank via env behave the same: with a
+        # deliverable author chat, send/resend fire but escalate
+        # (coordinator target "") is undeliverable.
+        st2 = self.make_store("m5b")
+        inc2, _ = self.make_sent_incident(st2)
+        sent2 = []
+        eng2 = engine_mod.Engine(st2, sender=sent2.append,
+                                 coordinator_chat="")
+        self.assertEqual([a["kind"] for a in eng2.tick(ts(30))],
+                         ["resend"])
+        self.assertEqual(eng2.tick(ts(60)), [])
+        self.assertTrue(st2.delivery_exists_for(
+            inc2["id"], "escalate",
+            "due:" + ts(60) + ":undeliverable"))
+
     def test_me_poller_main_once(self):
         # Round-2 M-E: the production entry point itself - flock,
         # token, registration wiring, cycle + intake + tick - runs
