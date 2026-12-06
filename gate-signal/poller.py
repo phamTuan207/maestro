@@ -202,7 +202,7 @@ class GitHubClient:
                 try:
                     data = json.loads(
                         response.read().decode("utf-8"))
-                except ValueError:
+                except (ValueError, RecursionError):
                     # Round-5 minor: an undecodable 200 body used
                     # to raise out of get() - the list lanes
                     # degraded via _fetch_pages_safe, but the
@@ -210,6 +210,9 @@ class GitHubClient:
                     # status fetch) crashed into the per-PR
                     # guard. A garbled body is no data: the
                     # callers' not-200/no-data paths handle it.
+                    # Round-6 n10: a deeply nested body raises
+                    # RecursionError, which is not a ValueError;
+                    # it is no data for the same reason.
                     log.warning("undecodable response body from"
                                 " %s; treating as no data", url)
                     data = None
@@ -349,7 +352,10 @@ def required_contexts(store, client, repo, base, now,
     raw_contexts = data.get("contexts")
     contexts = {c for c in raw_contexts if isinstance(c, str)} \
         if isinstance(raw_contexts, list) else set()
-    for check in data.get("checks") or []:
+    # Round-6 N6/m24: a non-iterable scalar `checks` (an int)
+    # raised TypeError out of this loop; only a list is iterated.
+    raw_checks = data.get("checks")
+    for check in raw_checks if isinstance(raw_checks, list) else []:
         if isinstance(check, dict) \
                 and isinstance(check.get("context"), str) \
                 and check["context"]:
@@ -452,7 +458,20 @@ def _fetch_pages(store, client, url, list_key=None, use_etag=True,
             return False, None, {}
         if etag:
             etags[current] = etag
-        page = data if list_key is None else data.get(list_key) or []
+        if list_key is None:
+            page = data
+        elif isinstance(data, dict):
+            page = data.get(list_key) or []
+        else:
+            page = None
+        if not isinstance(page, list):
+            # Round-6 N6: a non-list page payload (an int, a
+            # scalar) used to raise TypeError at items.extend,
+            # outside every per-item guard, and brick the whole
+            # observation. A non-list page is a failed fetch.
+            log.warning("list page from %s is not a list: %r;"
+                        " failing the fetch", current, page)
+            return False, None, {}
         items.extend(page)
         pages += 1
         current = _next_link(headers)
@@ -674,6 +693,15 @@ def _fetch_closed_pages(store, client, url, last_poll, now=None):
       truncation, never a complete walk, so the caller's
       cursor does not jump past unvisited pages.
 
+    Round-6 n2 (documented cost, accepted): an all-304 closed
+    history longer than the requests cap repeats up to 100
+    UNCHARGED conditional requests every cycle and never
+    advances last_poll - the walk cannot prove completeness
+    from 304s alone (a 304 carries no Link header), so the
+    cursor correctly stays put. The cost is wall-clock only:
+    304s are uncharged, and the updated-desc order surfaces
+    any real change on the earliest pages.
+
     Returns a dict: ok (False on a failed page or a refused
     gate - the caller then skips closed reconciliation AND
     leaves last_poll untouched, fix M2), items, etags,
@@ -814,9 +842,21 @@ def _fetch_pr_events(store, client, repo, pr, cap_exempt=False,
         if status == 200 and isinstance(data, dict) and data:
             if etag:
                 pending[url] = etag
+            statuses = data.get("statuses", [])
+            if not isinstance(statuses, list):
+                # Round-6 N6: a non-list statuses CONTAINER
+                # (e.g. an int) raised TypeError at the convert
+                # loop's iteration itself - outside M-I's
+                # per-item guard - and lost every event of the
+                # PR for the cycle. The leg degrades alone,
+                # with a warning; the other legs still count.
+                log.warning("statuses for %s PR %s is not a"
+                            " list: %r; skipping that leg",
+                            full, number, statuses)
+                statuses = []
             events += convert(
                 lambda s: status_event(repo, number, sha, s),
-                data.get("statuses", []), "statuses")
+                statuses, "statuses")
         elif status != 304:
             ok = False
     return ok, events, pending

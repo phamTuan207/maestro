@@ -3283,6 +3283,57 @@ class GateSignalTest(unittest.TestCase):
                 "%s/repos/%s/commits/%s/status" % (API, REPO, sha),
                 client.fetched)
 
+    def test_n6_noniterable_containers_degrade(self):
+        # Round-6 N6 (MAJOR): M-I guarded list ITEMS, but a
+        # non-iterable list CONTAINER raised TypeError outside
+        # the guard and bricked the PR's whole observation:
+        # (a) statuses as an int raised at the convert loop's
+        # iteration itself, losing the check-run events too;
+        # (b) an int page payload raised at items.extend in
+        # _fetch_pages; (c) a scalar `checks` raised out of
+        # required_contexts (round-5 m24 residual). Containers
+        # are validated before iteration now: a non-list page
+        # is a failed fetch, a non-list statuses/checks value
+        # degrades that leg only.
+        st = self.make_store()
+        cr = check_run_payload()["check_run"]
+        routes = repo_routes([pr_obj(1372)], crs=[cr],
+                             statuses=123)
+        client = FakeClient(routes)
+        summary = poller.poll_cycle(
+            st, client, [{"id": REPO_ID, "full_name": REPO}], T0,
+            REGISTRATION)
+        # The check-run leg survived the broken statuses leg:
+        # the red was observed and the SHA cursor advanced.
+        self.assertEqual(summary["failed_prs"], 0)
+        self.assertTrue(st.has_open_incident(REPO_ID, 1372))
+        self.assertEqual(st.get_cursor("pr_sha:%s:1372" % REPO_ID),
+                         SHA)
+        # (b) A non-list page payload is a failed fetch, not a
+        # raise.
+        st2 = self.make_store("n6-pages.db")
+        client2 = FakeClient({
+            "%s/repos/%s/pulls?state=open&per_page=100"
+            % (API, REPO): (200, 12345, None)})
+        ok, items, _etags = poller._fetch_pages(
+            st2, client2,
+            "%s/repos/%s/pulls?state=open&per_page=100"
+            % (API, REPO), now=T0)
+        self.assertFalse(ok)
+        self.assertIsNone(items)
+        # (c) A scalar `checks` in the protection payload no
+        # longer raises out of required_contexts.
+        st3 = self.make_store("n6-checks.db")
+        prot_url = ("%s/repos/%s/branches/main/protection/"
+                    "required_status_checks" % (API, REPO))
+        client3 = FakeClient({prot_url: (
+            200, {"contexts": ["arch-guard"], "checks": 123},
+            None)})
+        contexts = poller.required_contexts(
+            st3, client3, {"id": REPO_ID, "full_name": REPO},
+            "main", T0)
+        self.assertEqual(contexts, {"arch-guard"})
+
     def test_mi_malformed_list_item_loses_only_itself(self):
         # Round-5 M-I (MAJOR): one malformed item in a
         # check-runs list used to raise out of the conversion
