@@ -1442,6 +1442,122 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(st.list_pending_receipts(), [])
         self.assertFalse(st.delivery_exists(iid2, "receipt"))
 
+    def test_r7m3_replayed_receipt_not_recounted(self):
+        # Round-7 R7-m3 (MINOR): a re-judge rollback sets the
+        # cursor BEFORE the receipt line, so the next pass
+        # replays the receipt. The row-level dedupe kept the
+        # state correct, but the pass summary counted the
+        # replay as a fresh receipt. Only an actual recording
+        # counts now (record_delivery reports it).
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        iid = inc["id"]
+        second = receiver.ingest(st, make_event(run_id=777),
+                                 REQUIRED, REGISTRATION, now=T0)
+        iid2 = second["incident"]["id"]
+        engine_mod.Engine(st, sender=lambda action: None).tick(T0)
+        lines = [
+            {"type": "ack", "incident_id": iid,
+             "text": "ACK " + iid, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)},
+            {"type": "receipt", "incident_id": iid,
+             "at": ts(10)},
+            {"type": "ack", "incident_id": iid2,
+             "text": "ACK " + iid2, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)},
+        ]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text("".join(
+            json.dumps(e) + "\n" for e in lines),
+            encoding="utf-8")
+        real_ack = st.record_ack
+        calls = {"n": 0}
+
+        def flaky_ack(ack_iid, **kwargs):
+            if ack_iid == iid:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    # The re-judge of the deferred ACK fails
+                    # transiently once: the cursor rolls back
+                    # to the ACK line, before the receipt line.
+                    raise sqlite3.OperationalError(
+                        "database is locked")
+            return real_ack(ack_iid, **kwargs)
+
+        st.record_ack = flaky_ack
+        try:
+            first = engine_mod.consume_bridge_outbox(st, outbox)
+        finally:
+            st.record_ack = real_ack
+        self.assertEqual(first, {"acks": 0, "receipts": 1,
+                                 "acks_rejected": 0})
+        replay = engine_mod.consume_bridge_outbox(st, outbox)
+        # The receipt line replays but is NOT counted again,
+        # the deferred ACK is accepted, and exactly one receipt
+        # row exists.
+        self.assertEqual(replay["receipts"], 0)
+        self.assertEqual(replay["acks"], 1)
+        rows = st.conn.execute(
+            "SELECT COUNT(*) AS n FROM deliveries"
+            " WHERE incident_id = ? AND kind = 'receipt'",
+            (iid,)).fetchone()
+        self.assertEqual(rows["n"], 1)
+
+    def test_r7m2_duplicate_ack_against_acked_not_counted(self):
+        # Round-7 R7-m2 (MINOR): the pass summaries counted a
+        # REJECTION for a duplicate ACK judged against an
+        # incident an earlier ACK already closed - a twin ACK
+        # re-judged after its sibling won, and a replay of an
+        # accepted ACK after a crash between the re-judge and
+        # the cursor write. The obligation was met in both
+        # shapes, so neither counts as a rejection now; a late
+        # ACK against a green-closed incident still does.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        iid = inc["id"]
+        ack1 = {"type": "ack", "incident_id": iid,
+                "text": "ACK " + iid, "chat_id": "momo-main",
+                "sender_id": "momo", "sender_verified": True,
+                "msg_ts": ts(42)}
+        receipt = {"type": "receipt", "incident_id": iid,
+                   "at": ts(10)}
+        ack2 = dict(ack1, msg_ts=ts(50))
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text("".join(
+            json.dumps(e) + "\n" for e in (ack1, receipt, ack2)),
+            encoding="utf-8")
+        result = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(result, {"acks": 1, "receipts": 1,
+                                  "acks_rejected": 0})
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
+        # Replay shape: the cursor is lost (the crash window,
+        # simulated by deleting it) and the whole file is
+        # re-read; the accepted ACK and the receipt both replay
+        # and neither is counted.
+        st.delete_cursor("bridge_outbox_cursor")
+        replay = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(replay, {"acks": 0, "receipts": 0,
+                                  "acks_rejected": 0})
+        # A late ACK against a GREEN-closed incident is a real
+        # rejection and still counts.
+        second = receiver.ingest(st, make_event(run_id=777),
+                                 REQUIRED, REGISTRATION, now=T0)
+        iid2 = second["incident"]["id"]
+        engine_mod.Engine(st, sender=lambda action: None).tick(T0)
+        st.record_delivery(iid2, "receipt", ts(10))
+        st.update_incident(iid2, green_at=ts(60),
+                           status="self_resolved")
+        outbox2 = self.scratch / "bridge-outbox2.jsonl"
+        outbox2.write_text(json.dumps(
+            {"type": "ack", "incident_id": iid2,
+             "text": "ACK " + iid2, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(70)}) + "\n", encoding="utf-8")
+        late = engine_mod.consume_bridge_outbox(st, outbox2)
+        self.assertEqual(late["acks_rejected"], 1)
+
     def test_n4_slug_collision_keeps_both_reds(self):
         # Round-6 N4 (MAJOR): two distinct check names that
         # slugify identically ("Arch Guard!" and "arch-guard")

@@ -602,6 +602,10 @@ class Store:
         self.conn.commit()
 
     def record_delivery(self, iid, kind, at, detail=None):
+        """Record a delivery row. Returns True when a row was
+        recorded, False when an identical receipt was already
+        on file (round-7 R7-m3: the bridge intake summary
+        counts recordings, not replays)."""
         if kind == "receipt":
             # Round-5 minor: receipt rows were never deduped -
             # the outbox replay paths (rotation, legacy cursor)
@@ -613,11 +617,12 @@ class Store:
                 " AND kind = 'receipt' AND at IS ? AND detail IS ?"
                 " LIMIT 1", (iid, at, detail))
             if cur.fetchone() is not None:
-                return
+                return False
         self.conn.execute(
             "INSERT INTO deliveries (incident_id, kind, at, detail)"
             " VALUES (?, ?, ?, ?)", (iid, kind, at, detail))
         self.conn.commit()
+        return True
 
     def add_pending_receipt(self, iid, at):
         """Round-7 S2-R7-2 (coordinator ruling 2026-12-06:

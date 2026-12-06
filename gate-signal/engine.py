@@ -325,9 +325,19 @@ def _apply_outbox_entry_detailed(store, entry, registration=None):
                         " row on file); holding it pending",
                         iid)
             return None, None
-        store.record_delivery(iid, "receipt", normalized)
+        recorded = store.record_delivery(
+            iid, "receipt", normalized)
         store.clear_pending_receipts(iid)
-        return "receipt", None
+        if recorded:
+            return "receipt", None
+        # Round-7 R7-m3: an identical receipt is already on
+        # file (a replay after a cursor rollback or rotation).
+        # The row-level dedupe kept the STATE correct, but the
+        # pass summary counted the replay as a fresh receipt;
+        # only an actual recording counts now.
+        log.info("bridge outbox: receipt for %s already on"
+                 " file; not counted again", iid)
+        return None, None
     log.warning("bridge outbox: unknown entry type %r, skipping", kind)
     return None, None
 
@@ -427,10 +437,10 @@ def _attest_pending_receipts(store, result):
                      iid, "gone" if inc is None else "closed")
             continue
         if store.has_attested_delivery(iid):
-            store.record_delivery(iid, "receipt", at)
+            if store.record_delivery(iid, "receipt", at):
+                result["receipts"] += 1
             store.clear_pending_receipts(iid)
             attested.add(iid)
-            result["receipts"] += 1
             log.info("bridge outbox: pending receipt for %s"
                      " attested by its delivery row", iid)
             continue
@@ -571,7 +581,24 @@ def consume_bridge_outbox(store, path, registration=None):
         if applied == "ack":
             result["acks"] += 1
         elif applied == "ack_rejected":
-            result["acks_rejected"] += 1
+            inc = store.get_incident(entry.get("incident_id"))
+            if reason == "incident no longer open" \
+                    and inc is not None \
+                    and inc["status"] == "acked":
+                # Round-7 R7-m2: a duplicate ACK judged against
+                # an incident an earlier ACK already closed - a
+                # twin ACK re-judged after its sibling won, or a
+                # replay of an accepted ACK after a crash
+                # between the re-judge and the cursor write.
+                # The obligation WAS met; counting a rejection
+                # misleads anyone summing the pass summaries.
+                # (record_ack still logs every attempt in the
+                # acks table, so both judgements stay
+                # auditable. A late ACK against a green-closed
+                # or superseded incident still counts.)
+                pass
+            else:
+                result["acks_rejected"] += 1
         elif applied == "receipt":
             result["receipts"] += 1
         return True
