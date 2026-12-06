@@ -288,16 +288,41 @@ def payload_to_events(event_type, payload, pr_resolver=None):
     return [], "unsupported event type: %s" % event_type
 
 
+def persisted_required_checks(store, repo_id):
+    """Fix M-J (round 2): the requiredness the poller already
+    persists (cursor keys required:<repo_id>:<base>, written by
+    poller.required_contexts) is shared with the webhook lane, so
+    the lane no longer depends solely on the
+    GATE_SIGNAL_REQUIRED_CHECKS env list. Returns the union of the
+    cached contexts, or None when nothing is cached."""
+    contexts = set()
+    for _key, raw in store.cursor_items("required:%s:" % repo_id):
+        try:
+            entry = json.loads(raw)
+            contexts.update(entry["contexts"])
+        except (ValueError, KeyError, TypeError):
+            continue
+    return contexts or None
+
+
 def handle_event(store, event_type, payload, required_checks=None,
-                 registration=None, pr_resolver=None, now=None):
+                 registration=None, pr_resolver=None, now=None,
+                 required_resolver=None):
     """Process one webhook delivery. All store writes commit inside
     ingest() before this returns, hence before any HTTP response."""
     events, error = payload_to_events(event_type, payload, pr_resolver)
     if error:
         log.warning("webhook rejected: %s", error)
         return {"status": "malformed", "reason": error}
-    results = [ingest(store, event, required_checks, registration, now)
-               for event in events]
+    results = []
+    for event in events:
+        effective = required_checks
+        if required_resolver is not None:
+            resolved = required_resolver(store, event["repo_id"])
+            if resolved:
+                effective = set(required_checks or ()) | set(resolved)
+        results.append(ingest(store, event, effective, registration,
+                              now))
     if not results:
         return {"status": "ignored"}
     first = results[0]
@@ -360,7 +385,8 @@ def make_handler(store, required_checks=None, registration=None,
             try:
                 result = handle_event(
                     req_store, self.headers.get("X-GitHub-Event", ""),
-                    payload, required_checks, registration, pr_resolver)
+                    payload, required_checks, registration, pr_resolver,
+                    required_resolver=persisted_required_checks)
             except Exception:
                 log.exception("webhook handling failed")
                 self._reply(500, {"status": "error"})
@@ -399,11 +425,11 @@ def main():
     if required_checks is None:
         # Fix M10: never silently drop every red with a 200 — shout.
         print("WARNING: GATE_SIGNAL_REQUIRED_CHECKS is not set; the"
-              " webhook lane has NO requiredness configured and will"
-              " create zero incidents (all reds not-required)",
-              file=sys.stderr)
-        log.error("webhook lane started with no requiredness"
-                  " configured; all reds will be not-required")
+              " webhook lane relies on poller-persisted requiredness"
+              " (fix M-J) and creates zero incidents until the"
+              " poller has cached it", file=sys.stderr)
+        log.error("webhook lane started with no env requiredness;"
+                  " relying on poller-persisted requiredness")
     secret = webhook_secret(args.config)
     if secret is None:
         print("ERROR: no webhook secret configured (env"

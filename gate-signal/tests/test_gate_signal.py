@@ -1617,6 +1617,27 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(len(st.pending_notices()), 1)
         self.assertEqual(st.get_incident(iid)["status"], "self_resolved")
 
+    def test_mj_webhook_uses_poller_persisted_requiredness(self):
+        # Round-2 M-J: the webhook lane used to depend solely on
+        # GATE_SIGNAL_REQUIRED_CHECKS; with the env list unset it
+        # created zero incidents even where the poller had already
+        # persisted the repo's required contexts. The persisted set
+        # now resolves requiredness per event.
+        st = self.make_store()
+        st.set_cursor("required:%s:main" % REPO_ID, json.dumps(
+            {"contexts": ["arch-guard"], "at": T0}))
+        result = receiver.handle_event(
+            st, "check_run", check_run_payload(), None, REGISTRATION,
+            required_resolver=receiver.persisted_required_checks)
+        self.assertEqual(result["status"], "created")
+        st2 = self.make_store("mj2")
+        st2.set_cursor("required:%s:main" % REPO_ID, json.dumps(
+            {"contexts": ["arch-guard"], "at": T0}))
+        result2 = receiver.handle_event(st2, "check_run",
+                                        check_run_payload(), None,
+                                        REGISTRATION)
+        self.assertEqual(result2["status"], "not-required")
+
     def test_malformed_and_not_required(self):
         st = self.make_store()
         no_pr = check_run_payload(pull_requests=[])

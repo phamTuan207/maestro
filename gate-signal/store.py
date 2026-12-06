@@ -584,6 +584,15 @@ class Store:
             (key, value))
         self.conn.commit()
 
+    def cursor_items(self, prefix):
+        """All (key, value) cursor pairs whose key starts with
+        prefix (fix M-J, round 2: lets the webhook lane read the
+        requiredness cursors the poller persists)."""
+        cur = self.conn.execute(
+            "SELECT key, value FROM cursor WHERE key LIKE ?",
+            (prefix + "%",))
+        return [(row["key"], row["value"]) for row in cur.fetchall()]
+
     def log_request(self, at=None):
         self.conn.execute(
             "INSERT INTO rate_log (at) VALUES (?)", (at or now_ts(),))
