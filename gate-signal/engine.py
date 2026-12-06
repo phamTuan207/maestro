@@ -653,6 +653,15 @@ def consume_bridge_outbox(store, path, registration=None):
     try:
         handle = open(path, "rb")
     except FileNotFoundError:
+        # Round-8 RT8-3: a missing outbox used to return
+        # before the pending re-checks, so on this pass shape
+        # pending receipts neither attested nor aged and
+        # pending ACKs were not re-judged - contrary to the
+        # ruling's "re-checked at the end of every consume
+        # pass". The re-checks are store-side and need no
+        # outbox; run them here too.
+        _attest_pending_receipts(store, result)
+        _rejudge_pending_acks(store, result, registration)
         return result
     # Any other OSError (e.g. the path is a directory) propagates:
     # intake must fail loudly so the drivers report it (fix M7),

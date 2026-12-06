@@ -1616,6 +1616,53 @@ class GateSignalTest(unittest.TestCase):
             self.assertTrue(st.delivery_exists(iid, "receipt"))
             self.assertEqual(st.list_pending_receipts(), [])
 
+    def test_rt83_pending_recheck_runs_without_outbox(self):
+        # Round-8 RT8-3 (MINOR): a missing outbox file
+        # returned before _attest_pending_receipts, so on that
+        # pass shape pending receipts neither attested nor
+        # aged - contrary to the S2-R7-2 ruling's "re-checked
+        # at the end of every consume pass". The re-check is
+        # store-side and needs no outbox; it now runs on the
+        # missing-file path too.
+        st = self.make_store()
+        result = receiver.ingest(st, make_event(), REQUIRED,
+                                 REGISTRATION, now=T0)
+        iid = result["incident"]["id"]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": iid,
+             "at": ts(5)}) + "\n", encoding="utf-8")
+        engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(len(st.list_pending_receipts()), 1)
+        # The delivery row lands (retry re-send), then the
+        # outbox disappears: the missing-file pass still
+        # attests the pending receipt.
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        eng.tick(T0)
+        outbox.unlink()
+        result = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(result["receipts"], 1)
+        self.assertTrue(st.delivery_exists(iid, "receipt"))
+        self.assertEqual(st.list_pending_receipts(), [])
+        # And a still-unattested pending receipt AGES by one
+        # on a missing-file pass - it does not freeze.
+        result2 = receiver.ingest(st, make_event(run_id=779),
+                                   REQUIRED, REGISTRATION, now=T0)
+        iid2 = result2["incident"]["id"]
+        outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": iid2,
+             "at": ts(5)}) + "\n", encoding="utf-8")
+        engine_mod.consume_bridge_outbox(st, outbox)
+        rows = st.list_pending_receipts()
+        self.assertEqual(len(rows), 1)
+        aged_before = rows[0]["passes"]
+        outbox.unlink()
+        engine_mod.consume_bridge_outbox(st, outbox)
+        rows = st.list_pending_receipts()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["passes"], aged_before + 1)
+
     def test_r7m3_replayed_receipt_not_recounted(self):
         # Round-7 R7-m3 (MINOR): a re-judge rollback sets the
         # cursor BEFORE the receipt line, so the next pass
