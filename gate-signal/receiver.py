@@ -180,6 +180,21 @@ def validate_event(event):
         if normalized is None:
             return "bad red_at: %s" % event["red_at"]
         event["red_at"] = normalized
+    # Fix M12 (round 4): the fields validate_event never looked
+    # at - app_id, url, conclusion, repo - flowed into SQL and
+    # log/error paths unchecked: app_id="abc" stored TEXT in the
+    # provider-matching column (silently disabling app matching
+    # for that provider), url={"x": 1} raised TypeError at the
+    # store insert (a 500 in the poller lane, a dropped handler
+    # thread in the webhook lane). They are None-or-typed now.
+    app_id = event.get("app_id")
+    if app_id is not None and (isinstance(app_id, bool)
+                               or not isinstance(app_id, int)):
+        return "non-integer field: app_id"
+    for field in ("url", "conclusion", "repo"):
+        value = event.get(field)
+        if value is not None and not isinstance(value, str):
+            return "non-string field: %s" % field
     return None
 
 

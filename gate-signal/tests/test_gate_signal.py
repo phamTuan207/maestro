@@ -651,6 +651,30 @@ class GateSignalTest(unittest.TestCase):
             os.chdir(cwd)
         self.assertTrue((self.scratch / "bare.db").exists())
 
+    def test_m12_validate_event_type_checks(self):
+        # Round-4 M12: validate_event never type-checked
+        # app_id/url/conclusion/repo - a string app_id stored
+        # TEXT in the provider-matching column (silently
+        # disabling app matching), a dict url raised TypeError
+        # at the store insert (500 / dropped handler thread).
+        # All four are None-or-typed now, else malformed.
+        st = self.make_store()
+        for field, value in (("app_id", "abc"), ("app_id", True),
+                             ("app_id", 1.5),
+                             ("url", {"x": 1}), ("url", 42),
+                             ("conclusion", ["failure"]),
+                             ("repo", {"full": "name"})):
+            with self.subTest(field=field, value=repr(value)):
+                event = make_event()
+                event[field] = value
+                result = receiver.ingest(st, event, REQUIRED,
+                                         REGISTRATION, now=T0)
+                self.assertEqual(result["status"], "malformed")
+        self.assertEqual(st.count_incidents(), 0)
+        ok = receiver.ingest(st, make_event(), REQUIRED,
+                             REGISTRATION, now=T0)
+        self.assertEqual(ok["status"], "created")
+
     def test_m11_two_prs_two_incidents(self):
         # Fix M11: one webhook payload naming two PRs yields one
         # incident per PR, not just the first.
