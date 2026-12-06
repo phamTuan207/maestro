@@ -548,6 +548,23 @@ class Store:
             " AND detail = ? LIMIT 1", (iid, kind, detail))
         return cur.fetchone() is not None
 
+    def delivery_time_for(self, iid, kind, detail):
+        """The `at` of the earliest matching delivery row, or None
+        (fix M7, round 4). detail=None matches rows whose detail
+        IS NULL (e.g. bridge receipt rows)."""
+        if detail is None:
+            cur = self.conn.execute(
+                "SELECT at FROM deliveries WHERE incident_id = ?"
+                " AND kind = ? AND detail IS NULL ORDER BY id"
+                " LIMIT 1", (iid, kind))
+        else:
+            cur = self.conn.execute(
+                "SELECT at FROM deliveries WHERE incident_id = ?"
+                " AND kind = ? AND detail = ? ORDER BY id LIMIT 1",
+                (iid, kind, detail))
+        row = cur.fetchone()
+        return row["at"] if row is not None else None
+
     def pending_notices(self):
         """Delivery rows queued by mark_green, not yet emitted (M8)."""
         cur = self.conn.execute(

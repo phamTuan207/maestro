@@ -33,7 +33,11 @@ re-send that firing once - in exchange for never losing a wake
 silently and never asserting a sent_at for a message that was not
 sent: a duplicate wake is visible and recoverable, a lost wake
 with a false audit trail is not. The outbox sender flushes and
-fsyncs.
+fsyncs. The adjacent crash window - after the record commit,
+before the advance commit - is closed by fix M7 (round 4): the
+recovering tick stamps sent_at from the delivery row's own time,
+so an ACK sent in between still compares against the true send
+time.
 
 Resend gate (fix M7): at the resend stage the engine re-reads the
 bridge delivery receipt; when a receipt row exists for the incident
@@ -499,9 +503,14 @@ class Engine:
                     inc["id"], "receipt"):
                 # Fix M7: the bridge receipt says the message is
                 # visible; resending would be a duplicate wake.
+                # The receipt row's time is the delivery evidence
+                # for the sent_at stamp (fix B1/M7, round 4).
                 log.info("resend skipped for %s: receipt on file",
                          inc["id"])
-                self._advance(inc, stage, now)
+                self._advance(
+                    inc, stage, now,
+                    delivered_at=self.store.delivery_time_for(
+                        inc["id"], "receipt", None))
                 inc = self.store.get_incident(inc["id"])
                 continue
             action = {
@@ -557,6 +566,14 @@ class Engine:
             # record-first's lost send with a false sent_at - a
             # duplicate wake is visible and recoverable, a lost
             # wake with a false audit trail is not.
+            # Fix M7 (round 4): the adjacent window - a crash
+            # AFTER the record commit but BEFORE the advance
+            # commit - is closed by stamping sent_at from the
+            # delivery row's own `at` when the row already exists,
+            # never from the recovering tick's `now`: the row's
+            # time is when the message actually went out, and an
+            # ACK sent in between must compare against that.
+            delivered_at = now
             if not self.store.delivery_exists_for(inc["id"], stage,
                                                   due_key):
                 try:
@@ -572,7 +589,10 @@ class Engine:
                 self.store.record_delivery(inc["id"], stage, now,
                                            detail=due_key)
                 out.append(action)
-            self._advance(inc, stage, now, delivered_at=now)
+            else:
+                delivered_at = self.store.delivery_time_for(
+                    inc["id"], stage, due_key) or now
+            self._advance(inc, stage, now, delivered_at=delivered_at)
             inc = self.store.get_incident(inc["id"])
         return out
 

@@ -1230,6 +1230,34 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(st.get_incident(iid)["owner_ack_at"],
                          ts(42))
 
+    def test_m7_record_advance_crash_window_keeps_send_time(self):
+        # Round-4 M7: a crash AFTER the delivery-record commit
+        # but BEFORE the stage-advance commit left the incident
+        # at the send stage with a delivery row on file. The
+        # recovering tick skipped the send and advanced - but
+        # stamped sent_at with the NEW tick's now, up to a full
+        # poll interval after the message went out, so a genuine
+        # ACK sent in between was rejected as "not after
+        # sent_at". The advance now stamps sent_at from the
+        # delivery row's own time.
+        st = self.make_store()
+        result = ingest_payload(st, check_run_payload())
+        iid = result["incident"]["id"]
+        # Simulate the crashed tick: the send happened at T0 and
+        # its row committed; the advance never did.
+        st.record_delivery(iid, "send", T0, detail="due:" + T0)
+        sent = []
+        eng = engine_mod.Engine(st, sender=sent.append)
+        eng.tick(ts(300))
+        inc = st.get_incident(iid)
+        self.assertEqual(inc["sent_at"], T0)
+        # An ACK sent between the real send and the recovery
+        # tick is accepted.
+        accepted, reason = st.record_ack(
+            iid, text="ACK " + iid, chat_id="momo-main",
+            sender_id="momo", sender_verified=True, msg_ts=ts(42))
+        self.assertTrue(accepted, reason)
+
     def test_m5_blank_chat_targets_undeliverable(self):
         # Round-3 M5: an empty-string chat target (a set-but-empty
         # env var, or a blank registration entry) used to count as
