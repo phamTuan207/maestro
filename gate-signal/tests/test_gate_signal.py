@@ -4391,6 +4391,72 @@ class GateSignalTest(unittest.TestCase):
         self.assertGreaterEqual((due - before).total_seconds(), 250)
         self.assertLessEqual((due - before).total_seconds(), 360)
 
+    def test_n5_repeated_opens_do_not_move_live_backup_due(self):
+        # Round-6 N5 (MAJOR): the m6/m14 legacy repair reset a
+        # parseable past backup due to repair-time + 300 on
+        # EVERY Store() open whose probe saw it - and a past
+        # backup due is the normal state of a live incident
+        # awaiting a tick. The receiver opens a Store per
+        # webhook request, so webhook traffic postponed the
+        # last-resort backup page indefinitely (redteam repro
+        # R1). The repair now touches a backup due only on the
+        # legacy anchor (red_at + 300 with red_at !=
+        # detected_at); a live due survives repeated opens.
+        st = self.make_store()
+        result = ingest_payload(st, check_run_payload())
+        iid = result["incident"]["id"]
+        path = st.path
+        # Live overdue backup: red_at == detected_at (T0), the
+        # first backup due is detected_at + 300 - already past.
+        st.update_incident(iid, stage="backup",
+                           next_action_due=ts(300))
+        st.close()
+        for _ in range(3):
+            st2 = Store(path)
+            self.stores.append(st2)
+            self.assertEqual(
+                st2.get_incident(iid)["next_action_due"], ts(300))
+            st2.close()
+        # A genuinely legacy backup row (anchored to red_at,
+        # red_at != detected_at) is still repaired on open.
+        st3 = Store(path)
+        self.stores.append(st3)
+        st3.conn.execute(
+            "UPDATE incidents SET red_at = ?, detected_at = ?,"
+            " next_action_due = ? WHERE id = ?",
+            (T0, ts(600), ts(300), iid))
+        st3.conn.commit()
+        st3.close()
+        before = store_mod.parse_ts(store_mod.now_ts())
+        st4 = Store(path)
+        self.stores.append(st4)
+        due = store_mod.parse_ts(
+            st4.get_incident(iid)["next_action_due"])
+        self.assertGreaterEqual((due - before).total_seconds(),
+                                250)
+        self.assertLessEqual((due - before).total_seconds(), 360)
+
+    def test_n3_canonical_shaped_invalid_date_repaired(self):
+        # Round-6 n3 (MINOR): the legacy-repair probe keyed on
+        # timestamp SHAPE only, so a canonical-shaped invalid
+        # date (2026-13-45T99:99:99Z) passed every probe and
+        # was never repaired. The probe now range-checks the
+        # canonical fields; the repair normalizes the value
+        # (sent_at becomes None) instead of leaving a stuck
+        # obligation.
+        st = self.make_store()
+        result = ingest_payload(st, check_run_payload())
+        iid = result["incident"]["id"]
+        path = st.path
+        st.conn.execute(
+            "UPDATE incidents SET sent_at ="
+            " '2026-13-45T99:99:99Z' WHERE id = ?", (iid,))
+        st.conn.commit()
+        st.close()
+        st2 = Store(path)
+        self.stores.append(st2)
+        self.assertIsNone(st2.get_incident(iid)["sent_at"])
+
     def test_minor_prune_orphans_and_investigations(self):
         # Round-4 minors: prune_history kept ack/delivery rows
         # whose incident_id names NO incident (the IN-subquery

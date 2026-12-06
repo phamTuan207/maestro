@@ -247,13 +247,39 @@ class Store:
         present: (a) a non-canonical timestamp in a repaired
         field; (b) an open row whose parseable due still sits
         on a legacy anchor (red_at for the ladder stages,
-        red_at/detected_at for remind, a past due for backup);
-        (c) an inconsistent (no author, chat set) pair."""
+        red_at/detected_at for remind, red_at + 300 for
+        backup); (c) an inconsistent (no author, chat set)
+        pair.
+
+        Round-6 N5: probe (b)'s backup branch used to fire on
+        ANY past backup due - but a past backup due is the
+        NORMAL state of a live incident awaiting a tick, and
+        the receiver opens a Store per webhook request, so
+        webhook traffic postponed the last-resort backup page
+        by 300s per request, indefinitely. The branch now
+        fires only on the legacy anchor itself: a due exactly
+        at red_at + 300 with red_at != detected_at (pre-ruling
+        rows anchored the ladder to red_at; a live backup due
+        is detected_at + 300 for its first firing and
+        last-firing + 300 after that, never red_at + 300
+        unless the two anchors coincide, in which case the
+        row is indistinguishable from live and left alone).
+
+        Round-6 n3: probe (a) also catches canonical-SHAPED
+        invalid dates (2026-13-45T99:99:99Z): the GLOB alone
+        passed them, they parse to None, and the row was never
+        repaired. Month/day/hour/minute/second ranges are
+        range-checked in SQL per field."""
         fields = ("detected_at", "red_at", "sent_at", "owner_ack_at",
                   "takeover_at", "green_at", "next_action_due")
         where = " OR ".join(
-            "%s IS NOT NULL AND %s NOT GLOB '%s'"
-            % (field, field, self._CANONICAL_TS_GLOB)
+            "%s IS NOT NULL AND (%s NOT GLOB '%s'"
+            " OR substr(%s, 6, 2) NOT BETWEEN '01' AND '12'"
+            " OR substr(%s, 9, 2) NOT BETWEEN '01' AND '31'"
+            " OR substr(%s, 12, 2) > '23'"
+            " OR substr(%s, 15, 2) > '59'"
+            " OR substr(%s, 18, 2) > '60')"
+            % ((field, field, self._CANONICAL_TS_GLOB) + (field,) * 5)
             for field in fields)
         row = self.conn.execute(
             "SELECT 1 FROM incidents WHERE %s LIMIT 1"
@@ -292,9 +318,17 @@ class Store:
                             + timedelta(seconds=600):
                         self._repair_legacy_timestamps()
                         return
-            elif stage == "backup" and due < parse_ts(now_ts()):
-                self._repair_legacy_timestamps()
-                return
+            elif stage == "backup" \
+                    and row["red_at"] != row["detected_at"]:
+                # Round-6 N5: only the legacy anchor (red_at +
+                # 300, pre-ruling) marks a backup row as legacy;
+                # any other past due is a live row awaiting its
+                # tick and must not be reset by an open.
+                anchor = _parse_iso(row["red_at"])
+                if anchor is not None and due == anchor \
+                        + timedelta(seconds=300):
+                    self._repair_legacy_timestamps()
+                    return
 
     def _migrate_attempt_unique(self):
         """Fix B10 migration: rebuild `incidents` when its UNIQUE
@@ -874,7 +908,20 @@ class Store:
         red_at, then to now; red_at falls back to detected_at;
         sent_at / owner_ack_at / takeover_at / green_at become
         None; an open incident's unparseable next_action_due is
-        recomputed as detected_at + the stage's ladder offset."""
+        recomputed as detected_at + the stage's ladder offset.
+
+        Round-6 m14: the repair runs under BEGIN IMMEDIATE -
+        it used to be a full unlocked read-modify-write, so two
+        openers could interleave their scans and writes."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._repair_legacy_timestamps_locked()
+        except Exception:
+            self.conn.rollback()
+            raise
+        self.conn.commit()
+
+    def _repair_legacy_timestamps_locked(self):
         rows = self.conn.execute("SELECT * FROM incidents").fetchall()
         for row in rows:
             updates = {}
@@ -965,13 +1012,22 @@ class Store:
                                 break
                 elif row["status"] == "open" \
                         and row["stage"] == "backup" \
-                        and parse_ts(due) < parse_ts(now_ts()):
+                        and red != detected \
+                        and due == fmt_ts(parse_ts(red)
+                                           + timedelta(seconds=300)):
                     # Round-5 minor: a parseable backup due in
                     # the past was never reset (only the
                     # unparseable branch was), so the first tick
                     # after the repair fired a backup storm.
                     # One interval from the repair itself, like
                     # the unparseable case.
+                    # Round-6 N5: this reset now applies ONLY
+                    # to the legacy anchor (red_at + 300 with
+                    # red_at != detected_at). Round 5 reset
+                    # EVERY past backup due, but a past due is
+                    # the normal state of a live backup row -
+                    # resetting it on open postponed the page
+                    # indefinitely under receiver traffic.
                     due = fmt_ts(parse_ts(now_ts())
                                  + timedelta(seconds=300))
                 if row["next_action_due"] != due:
@@ -982,7 +1038,6 @@ class Store:
                 self.conn.execute(
                     "UPDATE incidents SET %s WHERE id = ?" % assignments,
                     tuple(updates.values()) + (row["id"],))
-        self.conn.commit()
 
     def undeliverable_recorded_since(self, iid, stage, since):
         """True when an ':undeliverable' audit row for this
