@@ -40,9 +40,16 @@ Error semantics (coordinator ruling 2026-12-06, fix round 3):
 import json
 import logging
 import os
+import re
+import threading
 from pathlib import Path
 
 log = logging.getLogger("gate-signal.registration")
+
+# Registration file keys are "<repo_id>:<pr>" (round-5 minor:
+# keys were never validated - a typo'd key loaded cleanly,
+# matched nothing at lookup, and failed silently).
+_KEY_RE = re.compile(r"^\d+:\d+$")
 
 
 def clean_entry(found, where="registration"):
@@ -135,18 +142,34 @@ def resolve(registration, repo_id, pr):
             return None, None
         return _clean_lookup_result(
             found, "registration for %s:%s" % (repo_id, pr))
+    # Round-5 M-A: the bare-callable and plain-mapping branches
+    # were the one unguarded path left - a raising callable (or
+    # a .get on a non-mapping) propagated straight into ingest,
+    # and a callable returning an (author, chat) PAIR was run
+    # through clean_entry and silently unregistered. Both
+    # branches are guarded now and route through
+    # _clean_lookup_result like the lookup path.
     if callable(registration):
-        found = registration(repo_id, pr)
-    else:
+        try:
+            found = registration(repo_id, pr)
+        except Exception:
+            log.exception("registration callable failed for"
+                          " %s:%s; treating the PR as"
+                          " unregistered", repo_id, pr)
+            return None, None
+        return _clean_lookup_result(
+            found, "registration for %s:%s" % (repo_id, pr))
+    try:
         found = registration.get((repo_id, pr))
+    except Exception:
+        log.exception("registration mapping failed for %s:%s;"
+                      " treating the PR as unregistered",
+                      repo_id, pr)
+        return None, None
     if not found:
         return None, None
-    try:
-        return clean_entry(
-            found, "registration for %s:%s" % (repo_id, pr))
-    except ValueError as exc:
-        log.error("%s; treating the PR as unregistered", exc)
-        return None, None
+    return _clean_lookup_result(
+        found, "registration for %s:%s" % (repo_id, pr))
 
 
 class RegistrationSource:
@@ -188,14 +211,11 @@ class MappingRegistrationSource(RegistrationSource):
                           " treating the PR as unregistered",
                           repo_id, pr)
             return None, None
-        if not found:
-            return None, None
-        try:
-            return clean_entry(
-                found, "registration for %s:%s" % (repo_id, pr))
-        except ValueError as exc:
-            log.error("%s; treating the PR as unregistered", exc)
-            return None, None
+        # Round-5 M-A: route through _clean_lookup_result like
+        # resolve() - a callable returning an (author, chat)
+        # pair was silently unregistered by clean_entry.
+        return _clean_lookup_result(
+            found, "registration for %s:%s" % (repo_id, pr))
 
 
 class JsonFileRegistrationSource(RegistrationSource):
@@ -208,9 +228,14 @@ class JsonFileRegistrationSource(RegistrationSource):
 
     def __init__(self, path):
         self.path = Path(path)
-        self._mtime = None
+        self._stamp = None
         self._map = {}
         self._stat_failed = False
+        # Round-5 minor: one source instance is shared between
+        # the receiver's request threads and the poller; _load
+        # mutates _map/_stamp, so lookups serialize on this
+        # lock instead of racing a half-replaced map.
+        self._lock = threading.Lock()
 
     def startup_problem(self):
         """One-shot check for the mains (ruling 2026-12-06): a
@@ -225,7 +250,11 @@ class JsonFileRegistrationSource(RegistrationSource):
                     % self.path)
         try:
             data = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
+            # Round-5 minor: a deeply nested file raises
+            # RecursionError out of json.loads, which is not a
+            # ValueError - it used to escape startup_problem
+            # and crash the mains' startup check.
             return ("registration file %s is not valid JSON"
                     % self.path)
         if not isinstance(data, dict):
@@ -233,6 +262,9 @@ class JsonFileRegistrationSource(RegistrationSource):
                     % self.path)
         bad = 0
         for key, entry in data.items():
+            if not _KEY_RE.match(key):
+                bad += 1  # malformed key (round-5 minor)
+                continue
             try:
                 author, _chat = clean_entry(
                     entry, "registration %s" % key)
@@ -253,8 +285,17 @@ class JsonFileRegistrationSource(RegistrationSource):
         return None
 
     def _load(self):
+        """Reload the file when it changed. Callers hold the
+        lock (lookup does). The cache stamp is (mtime, size) -
+        round-5 minor: mtime alone has one-second granularity
+        on some filesystems, so a same-second rewrite of a
+        different size was served stale forever; and a FAILED
+        load now clears the stamp, so a same-stamp fix is
+        re-read instead of the cleared map being served until
+        the next write."""
         try:
-            mtime = self.path.stat().st_mtime
+            stat = self.path.stat()
+            stamp = (stat.st_mtime, stat.st_size)
         except OSError:
             # Fix M2 (round 3): a missing file used to return
             # silently, so a misconfigured path degraded every
@@ -270,27 +311,37 @@ class JsonFileRegistrationSource(RegistrationSource):
                     " registrations resolve to undeliverable until"
                     " it appears", self.path)
             self._map = {}
-            self._mtime = None
+            self._stamp = None
             return
         self._stat_failed = False
-        if mtime == self._mtime:
+        if stamp == self._stamp:
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             log.error("cannot read registration file %s; serving"
                       " no registrations until it is fixed",
                       self.path)
             self._map = {}
+            self._stamp = None
             return
         if not isinstance(data, dict):
             log.error("registration file %s is not a JSON object;"
                       " serving no registrations until it is"
                       " fixed", self.path)
             self._map = {}
+            self._stamp = None
             return
         cleaned = {}
         for key, entry in data.items():
+            if not _KEY_RE.match(key):
+                # Round-5 minor: keys are "<repo_id>:<pr>"; a
+                # typo'd key can never match a lookup, so it is
+                # dropped loudly at load instead of failing
+                # silently forever.
+                log.error("dropping registration entry with a"
+                          " malformed key %r in %s", key, self.path)
+                continue
             try:
                 author, chat = clean_entry(
                     entry, "registration %s" % key)
@@ -302,18 +353,19 @@ class JsonFileRegistrationSource(RegistrationSource):
                 continue
             cleaned[key] = {"author": author, "target_chat": chat}
         self._map = cleaned
-        # Fix M5 (round 4): _mtime is set ONLY after a successful
-        # load - the old code set it before the read, so a failed
-        # read pinned the stale map until the next write changed
-        # the mtime again.
-        self._mtime = mtime
+        # Fix M5 (round 4): the stamp is set ONLY after a
+        # successful load - the old code set it before the read,
+        # so a failed read pinned the stale map until the next
+        # write changed the mtime again.
+        self._stamp = stamp
 
     def lookup(self, repo_id, pr):
-        self._load()
-        found = self._map.get("%s:%s" % (repo_id, pr))
-        if not found:
-            return None, None
-        return found["author"], found["target_chat"]
+        with self._lock:
+            self._load()
+            found = self._map.get("%s:%s" % (repo_id, pr))
+            if not found:
+                return None, None
+            return found["author"], found["target_chat"]
 
 
 def default_registration():
