@@ -51,9 +51,11 @@ ingests, under WAL + busy_timeout.)
 
 import argparse
 import fcntl
+import hashlib
 import json
 import logging
 import os
+import sqlite3
 import sys
 import time
 from datetime import timedelta
@@ -217,34 +219,50 @@ def _apply_outbox_entry(store, entry, registration=None):
 
 
 def _outbox_offset(store, raw, inode):
-    """Byte offset to resume from (fix RB3/N3): the durable cursor
-    carries the file identity (inode) and a byte offset. A replaced
-    or truncated file (inode changed, or the offset now lies past
-    the end) restarts from 0 instead of stalling forever. A legacy
-    line-count cursor from before round 2 is honored once."""
+    """Byte offset to resume from (fix RB3/N3, hardened round 3).
+
+    The durable cursor carries the file identity (inode), a byte
+    offset, the file size when the cursor was written, and a hash
+    of the consumed prefix's tail. Resume is refused (restart at
+    0) when: the inode changed (rotation); the offset lies past
+    the end; the file is smaller than the stored size; or the
+    prefix tail no longer hashes to the stored value. That last
+    check is fix M10: copytruncate rotation keeps the inode,
+    truncates in place and regrows past the old offset - the
+    round-2 inode+offset cursor resumed mid-line in the NEW file
+    and silently skipped its head, losing ACKs. Replaying from 0
+    is safe: ACKs are first-wins and receipts are
+    existence-checked.
+
+    A legacy line-count cursor (pre-round-2) is ignored, also a
+    restart at 0 (round-3 minor): after a rotation its line count
+    points into a different file and skipped fresh lines; replay
+    is safe for the same reason. A round-2 cursor (inode+offset
+    only) is still honored."""
     raw_cursor = store.get_cursor("bridge_outbox_cursor")
     if raw_cursor:
         try:
             data = json.loads(raw_cursor)
-            if int(data["inode"]) == inode \
-                    and int(data["offset"]) <= len(raw):
-                return int(data["offset"])
-            return 0
+            if int(data["inode"]) != inode:
+                return 0
+            offset = int(data["offset"])
+            if offset > len(raw):
+                return 0
+            size = data.get("size")
+            if size is not None and len(raw) < int(size):
+                return 0
+            tail = data.get("tail")
+            if tail is not None:
+                window = raw[max(0, offset - 64):offset]
+                if hashlib.sha256(window).hexdigest() != tail:
+                    return 0
+            return offset
         except (ValueError, KeyError, TypeError):
-            pass
-    legacy = store.get_cursor("bridge_outbox_lines")
-    if legacy:
-        try:
-            seen_lines = int(legacy)
-        except ValueError:
             return 0
-        pos = 0
-        for _ in range(seen_lines):
-            nl = raw.find(b"\n", pos)
-            if nl < 0:
-                return len(raw)
-            pos = nl + 1
-        return pos
+    if store.get_cursor("bridge_outbox_lines"):
+        log.warning("ignoring legacy line-count bridge outbox"
+                    " cursor; replaying from 0 (ACKs are"
+                    " first-wins, receipts idempotent)")
     return 0
 
 
@@ -265,14 +283,30 @@ def consume_bridge_outbox(store, path, registration=None):
     offset, fix N3) advances past it, so a poisoned line cannot
     brick the poller on every restart. A torn final line (the
     bridge is mid-append) is held back until it is completed.
+
+    Round-3 hardening: the cursor also carries the file size and
+    a hash of the consumed prefix's tail, so an in-place
+    truncate+regrow (copytruncate) restarts at 0 instead of
+    skipping the new head (fix M10); the file is snapshotted
+    (stat first, then read exactly that many bytes) so a rotation
+    mid-read cannot store a cursor describing different bytes;
+    and a TRANSIENT store failure (sqlite OperationalError, e.g.
+    the DB briefly locked past busy_timeout) stops the consume
+    WITHOUT advancing past the entry, so a valid ACK is retried
+    next consume instead of being lost like a poisoned line.
     """
     result = {"acks": 0, "receipts": 0}
     path = Path(path)
     if not path.exists():
         return result
-    raw = path.read_bytes()
     try:
-        inode = path.stat().st_ino
+        snapshot = path.stat()
+    except OSError:
+        return result
+    inode = snapshot.st_ino
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(snapshot.st_size)
     except OSError:
         return result
     offset = _outbox_offset(store, raw, inode)
@@ -280,26 +314,45 @@ def consume_bridge_outbox(store, path, registration=None):
     if chunk and not chunk.endswith(b"\n"):
         cut = chunk.rfind(b"\n")
         chunk = chunk[:cut + 1] if cut >= 0 else b""
-    for raw_line in chunk.split(b"\n"):
+    consumed = 0
+    pos = 0
+    while pos < len(chunk):
+        nl = chunk.find(b"\n", pos)
+        if nl < 0:
+            break  # defensive: chunk was trimmed to whole lines
+        raw_line = chunk[pos:nl]
+        line_end = nl + 1
+        pos = line_end
         line = raw_line.decode("utf-8", "replace").strip()
         if not line:
+            consumed = line_end
             continue
         try:
             entry = json.loads(line)
         except ValueError:
             log.warning("bridge outbox: skipping non-JSON line")
+            consumed = line_end
             continue
         try:
             applied = _apply_outbox_entry(store, entry, registration)
+        except sqlite3.OperationalError:
+            log.exception("bridge outbox: transient store failure;"
+                          " this entry is retried next consume")
+            break
         except Exception:
             log.exception("bridge outbox: entry failed, skipping")
+            consumed = line_end
             continue
+        consumed = line_end
         if applied == "ack":
             result["acks"] += 1
         elif applied == "receipt":
             result["receipts"] += 1
+    new_offset = offset + consumed
     store.set_cursor("bridge_outbox_cursor", json.dumps(
-        {"inode": inode, "offset": offset + len(chunk)}))
+        {"inode": inode, "offset": new_offset, "size": len(raw),
+         "tail": hashlib.sha256(
+             raw[max(0, new_offset - 64):new_offset]).hexdigest()}))
     return result
 
 

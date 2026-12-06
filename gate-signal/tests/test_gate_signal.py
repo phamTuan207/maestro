@@ -15,6 +15,7 @@ import http.client
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import threading
 import unittest
@@ -1729,6 +1730,91 @@ class GateSignalTest(unittest.TestCase):
         rotated.replace(outbox)
         result = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(result, {"acks": 0, "receipts": 1})
+
+    def test_m10_outbox_truncate_regrow_same_inode(self):
+        # Round-3 M10: copytruncate rotation keeps the inode,
+        # truncates in place and regrows PAST the old offset. The
+        # round-2 cursor (inode + offset) resumed mid-line in the
+        # new file, the fragment failed JSON parsing, and the ACK
+        # in the new head was skipped forever. The cursor now
+        # carries the size and a hash of the consumed prefix's
+        # tail; a rewritten prefix restarts the consume at 0.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "receipt", "incident_id": inc["id"],
+             "at": ts(10)}) + "\n", encoding="utf-8")
+        result = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(result, {"acks": 0, "receipts": 1})
+        inode_before = outbox.stat().st_ino
+        ack = {"type": "ack", "incident_id": inc["id"],
+               "text": "ACK " + inc["id"], "chat_id": "momo-main",
+               "sender_id": "momo", "sender_verified": True,
+               "msg_ts": ts(42), "pad": "x" * 600}
+        with open(outbox, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(ack) + "\n")
+        self.assertEqual(outbox.stat().st_ino, inode_before)
+        result = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(result, {"acks": 1, "receipts": 0})
+        self.assertEqual(st.get_incident(inc["id"])["status"],
+                         "acked")
+
+    def test_minor_outbox_transient_failure_retried(self):
+        # Round-3 minor: the blanket per-entry skip advanced the
+        # cursor past a valid ACK when the failure was TRANSIENT
+        # (DB briefly locked past busy_timeout) - the ACK was lost
+        # forever. A sqlite OperationalError now stops the consume
+        # without advancing; the next consume retries the entry.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "ack", "incident_id": inc["id"],
+             "text": "ACK " + inc["id"], "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)}) + "\n", encoding="utf-8")
+        real_ack = st.record_ack
+        calls = {"n": 0}
+
+        def flaky_ack(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real_ack(*args, **kwargs)
+
+        st.record_ack = flaky_ack
+        try:
+            first = engine_mod.consume_bridge_outbox(st, outbox)
+        finally:
+            st.record_ack = real_ack
+        self.assertEqual(first, {"acks": 0, "receipts": 0})
+        self.assertEqual(st.get_incident(inc["id"])["status"],
+                         "open")
+        second = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(second, {"acks": 1, "receipts": 0})
+        self.assertEqual(st.get_incident(inc["id"])["status"],
+                         "acked")
+
+    def test_minor_legacy_outbox_cursor_replayed(self):
+        # Round-3 minor: a legacy line-count cursor (pre-round-2)
+        # combined with a rotated file skipped fresh lines - the
+        # count pointed into a different file. The legacy cursor
+        # is now ignored and the file replayed from 0; replay is
+        # safe because ACKs are first-wins.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        st.set_cursor("bridge_outbox_lines", "1")
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "ack", "incident_id": inc["id"],
+             "text": "ACK " + inc["id"], "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)}) + "\n", encoding="utf-8")
+        result = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(result, {"acks": 1, "receipts": 0})
+        self.assertEqual(st.get_incident(inc["id"])["status"],
+                         "acked")
 
     def test_m10_checks_array_and_gate_list(self):
         # Fix M10: requiredness reads the protection `checks` array
