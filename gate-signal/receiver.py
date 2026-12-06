@@ -551,6 +551,9 @@ def main():
               " handler will refuse all webhook deliveries (fail"
               " closed, fix B5)", file=sys.stderr)
         log.error("no webhook secret configured; failing closed")
+    # Round-4 minor: resolve symlinks once, as in the other
+    # mains, so every spelling names the same real file.
+    args.db = os.path.realpath(args.db)
     # Round-3 minor: a bare --db filename has dirname "" and
     # makedirs("") raised; only create a directory when named.
     _db_dir = os.path.dirname(args.db)
@@ -562,12 +565,15 @@ def main():
         print("WARNING: no registration source configured (env"
               " GATE_SIGNAL_REGISTRATION_FILE); incidents will be"
               " recorded but UNDELIVERABLE (fix RB2)", file=sys.stderr)
-    problem = getattr(registration, "startup_problem", None)
-    if problem is not None and problem():
+    # Round-4 minor: startup_problem() is called ONCE (it logs
+    # and re-reads the file; the old code called it twice).
+    problem = registration.startup_problem() \
+        if hasattr(registration, "startup_problem") else None
+    if problem:
         # Fix M2 (round 3): a configured-but-broken registration
         # file fails loud at startup, never a silent degrade.
         print("WARNING: %s; incidents will be recorded but"
-              " UNDELIVERABLE until it is fixed" % problem(),
+              " UNDELIVERABLE until it is fixed" % problem,
               file=sys.stderr)
     server = ThreadingHTTPServer(
         (args.host, args.port),

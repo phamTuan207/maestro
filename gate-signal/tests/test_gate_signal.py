@@ -2466,6 +2466,15 @@ class GateSignalTest(unittest.TestCase):
         persisted = json.loads(st.get_cursor(key))["contexts"]
         self.assertTrue(all(isinstance(c, str)
                             for c in persisted))
+        # A bare STRING contexts value on the fresh path is not
+        # a set of characters either (the N15 bug, fresh side).
+        st.delete_cursor(key)
+        routes[protection_url] = (200, {
+            "contexts": "arch-guard", "checks": []}, None)
+        contexts = poller.required_contexts(
+            st, client, {"id": REPO_ID, "full_name": REPO},
+            "main", T0)
+        self.assertEqual(contexts, set())
 
     def test_minor_cap_exempt_pages_bounded(self):
         # Round-4 minor: cap-exempt (stop-mode) list fetches

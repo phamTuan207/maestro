@@ -311,9 +311,12 @@ def required_contexts(store, client, repo, base, now,
         return cached
     # Round-4 minor: only string contexts are kept - a non-string
     # context from the payload was persisted into the cache and
-    # polluted every later requiredness comparison.
-    contexts = {c for c in (data.get("contexts") or [])
-                if isinstance(c, str)}
+    # polluted every later requiredness comparison; and the
+    # value must be a LIST - a bare string became a set of
+    # single characters (the N15 bug, on the fresh path).
+    raw_contexts = data.get("contexts")
+    contexts = {c for c in raw_contexts if isinstance(c, str)} \
+        if isinstance(raw_contexts, list) else set()
     for check in data.get("checks") or []:
         if isinstance(check, dict) \
                 and isinstance(check.get("context"), str) \
