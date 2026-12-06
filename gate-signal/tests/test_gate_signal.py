@@ -957,6 +957,50 @@ class GateSignalTest(unittest.TestCase):
         again = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(again, {"acks": 0, "receipts": 0})
 
+    def test_rb3_outbox_poison_and_rotation(self):
+        # Round-2 RB3: one malformed bridge-outbox line used to
+        # brick the poller forever (the cursor advanced only after a
+        # fully successful consume). Now bad entries are skipped,
+        # the cursor advances past them, a torn final line is held
+        # back, the string "false" is not a verified sender (N14),
+        # and a replaced file restarts cleanly (N3).
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        good_ack = {"type": "ack", "incident_id": inc["id"],
+                    "text": "ACK " + inc["id"], "chat_id": "momo-main",
+                    "sender_id": "momo", "sender_verified": True,
+                    "msg_ts": ts(42)}
+        lines = [
+            "[1,2]",  # valid JSON, not an object
+            json.dumps({"type": "ack", "incident_id": inc["id"],
+                        "text": 123}),  # non-string text
+            json.dumps(dict(good_ack, sender_verified="false")),
+            json.dumps({"type": "receipt", "incident_id": inc["id"],
+                        "at": ts(10)}),
+        ]
+        outbox.write_text("\n".join(lines) + "\n" +
+                          json.dumps(good_ack),  # torn: no newline
+                          encoding="utf-8")
+        result = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(result, {"acks": 1, "receipts": 1})
+        # The "false"-verified ACK was applied and rejected; the
+        # torn good ACK has not been consumed yet.
+        self.assertEqual(st.get_incident(inc["id"])["status"], "open")
+        with open(outbox, "a", encoding="utf-8") as handle:
+            handle.write("\n")
+        result = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(result, {"acks": 1, "receipts": 0})
+        self.assertEqual(st.get_incident(inc["id"])["status"], "acked")
+        # Rotation: a replaced file (new inode) restarts from 0.
+        rotated = self.scratch / "bridge-outbox.new"
+        rotated.write_text(json.dumps(
+            {"type": "receipt", "incident_id": inc["id"],
+             "at": ts(20)}) + "\n", encoding="utf-8")
+        rotated.replace(outbox)
+        result = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(result, {"acks": 0, "receipts": 1})
+
     def test_m10_checks_array_and_gate_list(self):
         # Fix M10: requiredness reads the protection `checks` array
         # as well as `contexts`, and the local gate list alone is a

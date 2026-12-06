@@ -107,49 +107,135 @@ def outbox_sender(db_path):
     return send
 
 
+def _sender_verified(value):
+    """Fix N14 (round 2): only a real boolean True (or the string
+    "true") counts as verified. The string "false" must not be
+    truthy here - the reader never trusts an entry's types."""
+    return value is True or (isinstance(value, str)
+                             and value.strip().lower() == "true")
+
+
+def _apply_outbox_entry(store, entry):
+    """Validate and apply one bridge outbox entry (fix RB3).
+    Returns "ack", "receipt", or None when the entry is skipped."""
+    if not isinstance(entry, dict):
+        log.warning("bridge outbox: skipping non-object entry")
+        return None
+    iid = entry.get("incident_id")
+    if not isinstance(iid, str) or not iid:
+        log.warning("bridge outbox: entry without a string"
+                    " incident_id, skipping")
+        return None
+    kind = entry.get("type")
+    if kind == "ack":
+        text = entry.get("text")
+        if not isinstance(text, str):
+            log.warning("bridge outbox: ack for %s has non-string"
+                        " text, skipping", iid)
+            return None
+        store.record_ack(
+            iid, text=text,
+            chat_id=entry.get("chat_id"),
+            sender_id=entry.get("sender_id"),
+            sender_verified=_sender_verified(
+                entry.get("sender_verified")),
+            msg_ts=entry.get("msg_ts"),
+            replied_to_id=entry.get("reply_to"))
+        return "ack"
+    if kind == "receipt":
+        at = entry.get("at")
+        store.record_delivery(
+            iid, "receipt",
+            at if isinstance(at, str) else store_mod.now_ts())
+        return "receipt"
+    log.warning("bridge outbox: unknown entry type %r, skipping", kind)
+    return None
+
+
+def _outbox_offset(store, raw, inode):
+    """Byte offset to resume from (fix RB3/N3): the durable cursor
+    carries the file identity (inode) and a byte offset. A replaced
+    or truncated file (inode changed, or the offset now lies past
+    the end) restarts from 0 instead of stalling forever. A legacy
+    line-count cursor from before round 2 is honored once."""
+    raw_cursor = store.get_cursor("bridge_outbox_cursor")
+    if raw_cursor:
+        try:
+            data = json.loads(raw_cursor)
+            if int(data["inode"]) == inode \
+                    and int(data["offset"]) <= len(raw):
+                return int(data["offset"])
+            return 0
+        except (ValueError, KeyError, TypeError):
+            pass
+    legacy = store.get_cursor("bridge_outbox_lines")
+    if legacy:
+        try:
+            seen_lines = int(legacy)
+        except ValueError:
+            return 0
+        pos = 0
+        for _ in range(seen_lines):
+            nl = raw.find(b"\n", pos)
+            if nl < 0:
+                return len(raw)
+            pos = nl + 1
+        return pos
+    return 0
+
+
 def consume_bridge_outbox(store, path):
     """Bridge intake (fix M7): read new lines of the bridge outbox
-    JSONL and apply them — ACK entries go through the five-condition
+    JSONL and apply them - ACK entries go through the five-condition
     rule in Store.record_ack, receipt entries record that the bridge
     confirms the message is visible (the resend stage re-reads
-    them). Progress is a durable cursor, so a restart never
-    re-applies an entry. Entry shapes:
+    them). Entry shapes:
       {"type": "ack", "incident_id": ..., "text": ..., "chat_id": ...,
        "sender_id": ..., "sender_verified": bool, "msg_ts": ...,
        "reply_to": ...}
       {"type": "receipt", "incident_id": ..., "at": ...}
+
+    Fix RB3 (round 2): every entry is shape-validated and applied
+    under a per-entry guard - one malformed line is logged and
+    skipped, never a crash, and the cursor (file inode + byte
+    offset, fix N3) advances past it, so a poisoned line cannot
+    brick the poller on every restart. A torn final line (the
+    bridge is mid-append) is held back until it is completed.
     """
     result = {"acks": 0, "receipts": 0}
     path = Path(path)
     if not path.exists():
         return result
-    lines = path.read_text(encoding="utf-8").splitlines()
-    seen = int(store.get_cursor("bridge_outbox_lines", "0") or 0)
-    for line in lines[seen:]:
-        line = line.strip()
+    raw = path.read_bytes()
+    try:
+        inode = path.stat().st_ino
+    except OSError:
+        return result
+    offset = _outbox_offset(store, raw, inode)
+    chunk = raw[offset:]
+    if chunk and not chunk.endswith(b"\n"):
+        cut = chunk.rfind(b"\n")
+        chunk = chunk[:cut + 1] if cut >= 0 else b""
+    for raw_line in chunk.split(b"\n"):
+        line = raw_line.decode("utf-8", "replace").strip()
         if not line:
             continue
         try:
             entry = json.loads(line)
         except ValueError:
+            log.warning("bridge outbox: skipping non-JSON line")
             continue
-        iid = entry.get("incident_id")
-        if not iid:
+        try:
+            applied = _apply_outbox_entry(store, entry)
+        except Exception:
+            log.exception("bridge outbox: entry failed, skipping")
             continue
-        if entry.get("type") == "ack":
-            store.record_ack(
-                iid, text=entry.get("text") or "",
-                chat_id=entry.get("chat_id"),
-                sender_id=entry.get("sender_id"),
-                sender_verified=bool(entry.get("sender_verified")),
-                msg_ts=entry.get("msg_ts"),
-                replied_to_id=entry.get("reply_to"))
+        if applied == "ack":
             result["acks"] += 1
-        elif entry.get("type") == "receipt":
-            store.record_delivery(iid, "receipt",
-                                  entry.get("at") or store_mod.now_ts())
+        elif applied == "receipt":
             result["receipts"] += 1
-    store.set_cursor("bridge_outbox_lines", str(len(lines)))
+    store.set_cursor("bridge_outbox_cursor", json.dumps(
+        {"inode": inode, "offset": offset + len(chunk)}))
     return result
 
 
