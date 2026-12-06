@@ -4206,6 +4206,14 @@ class GateSignalTest(unittest.TestCase):
             "msg_ts": ts(42)}) + "\n", encoding="utf-8")
         first = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(first["acks"], 1)
+
+        def ack_rows():
+            return st.conn.execute(
+                "SELECT COUNT(*) AS n FROM acks"
+                " WHERE incident_id = ?",
+                (inc["id"],)).fetchone()["n"]
+
+        self.assertEqual(ack_rows(), 1)
         cursor = json.loads(st.get_cursor("bridge_outbox_cursor"))
         st.set_cursor("bridge_outbox_cursor", json.dumps(
             {"inode": cursor["inode"], "offset": cursor["offset"]}))
@@ -4219,8 +4227,16 @@ class GateSignalTest(unittest.TestCase):
         # longer counts as a rejection in the summary - the
         # obligation was met; the attempt still lands in the
         # acks table. Both replays below therefore report 0.
+        # Round-8 assertion change (RT8-2): those summaries
+        # are now identical to a no-read consume ({0,0,0}
+        # either way), so the summaries alone can no longer
+        # prove the replay happened. The replay IS observable
+        # in the acks table - record_ack logs every judgement -
+        # so each replay below also asserts the row count grew
+        # by exactly one. The summary assertions are unchanged.
         self.assertEqual(replay["acks"], 0)
         self.assertEqual(replay["acks_rejected"], 0)
+        self.assertEqual(ack_rows(), 2)
         st.set_cursor("bridge_outbox_cursor", json.dumps(
             {"inode": cursor["inode"], "offset": -5,
              "size": cursor["size"], "tail": cursor["tail"],
@@ -4228,6 +4244,7 @@ class GateSignalTest(unittest.TestCase):
         replay2 = engine_mod.consume_bridge_outbox(st, outbox)
         self.assertEqual(replay2["acks"], 0)
         self.assertEqual(replay2["acks_rejected"], 0)
+        self.assertEqual(ack_rows(), 3)
 
     def test_minor_outbox_error_classification(self):
         # Round-4 minor: the transient/permanent split keyed
