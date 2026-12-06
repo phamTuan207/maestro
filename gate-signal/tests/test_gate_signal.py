@@ -306,6 +306,178 @@ class GateSignalTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_mf_drain_slow_dribble_hits_total_deadline(self):
+        # Round-5 M-F (MAJOR): the drain timeout was PER-READ,
+        # so a client dribbling one byte per interval (each
+        # read inside its own timeout) pinned the handler
+        # thread indefinitely; and the normal-path body read
+        # had no timeout at all. The drain is bounded by a
+        # total deadline now, and the normal read carries the
+        # same bound.
+        import socket
+        import time
+        st = self.make_store()
+        server = self._serve(receiver.make_handler(
+            st, REQUIRED, REGISTRATION, secret=SECRET))
+        try:
+            with mock.patch.object(receiver, "DRAIN_TIMEOUT_SECONDS",
+                                   2):
+                # (a) Oversized body, slow-dribbled: the 413
+                # must arrive at the total deadline (~2s), not
+                # after the whole dribble.
+                sock = socket.create_connection(
+                    ("127.0.0.1", server.server_address[1]),
+                    timeout=10)
+                try:
+                    sock.sendall(
+                        b"POST /webhook HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Content-Length: %d\r\n\r\n"
+                        % (receiver.MAX_BODY + 1000))
+                    stop = threading.Event()
+
+                    def dribble():
+                        while not stop.is_set():
+                            try:
+                                sock.sendall(b"x")
+                            except OSError:
+                                return
+                            time.sleep(0.25)
+
+                    thread = threading.Thread(target=dribble,
+                                              daemon=True)
+                    thread.start()
+                    sock.settimeout(8)
+                    started = time.monotonic()
+                    data = b""
+                    try:
+                        while b"\r\n\r\n" not in data:
+                            chunk = sock.recv(4096)
+                            if not chunk:
+                                break
+                            data += chunk
+                    except socket.timeout:
+                        self.fail("slow-dribble drain was not"
+                                  " bounded by a total deadline")
+                    elapsed = time.monotonic() - started
+                    stop.set()
+                    self.assertIn(b"413", data.split(b"\r\n")[0])
+                    self.assertLess(elapsed, 6)
+                finally:
+                    stop.set()
+                    sock.close()
+                # (b) Normal-path body that stalls mid-send:
+                # the connection must resolve (drop) within the
+                # bound instead of pinning the thread.
+                sock = socket.create_connection(
+                    ("127.0.0.1", server.server_address[1]),
+                    timeout=10)
+                try:
+                    sock.sendall(
+                        b"POST /webhook HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Content-Length: 100\r\n\r\n"
+                        b"0123456789")
+                    sock.settimeout(8)
+                    started = time.monotonic()
+                    try:
+                        data = sock.recv(4096)
+                    except (ConnectionResetError, BrokenPipeError):
+                        data = b""
+                    except socket.timeout:
+                        self.fail("stalled body read had no"
+                                  " timeout; the handler thread"
+                                  " stayed pinned")
+                    self.assertEqual(data, b"")
+                    self.assertLess(time.monotonic() - started, 6)
+                finally:
+                    sock.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_mh_app_id_range_validated(self):
+        # Round-5 M-H (MAJOR): app_id got the type check but
+        # not the range check the other id fields get - a
+        # negative app_id, or one past SQLite's int64, passed
+        # validation.
+        for bad in (-1, 2 ** 63):
+            with self.subTest(app_id=bad):
+                self.assertIsNotNone(
+                    receiver.validate_event(make_event(app_id=bad)))
+        self.assertIsNone(
+            receiver.validate_event(make_event(app_id=2 ** 63 - 1)))
+
+    def test_m37_webhook_path_ignores_query_string(self):
+        # Round-5 minor: do_POST matched the path exactly, so
+        # a delivery to /webhook?delivery=... 404ed. The path
+        # component is compared now.
+        st = self.make_store()
+        server = self._serve(receiver.make_handler(
+            st, REQUIRED, REGISTRATION, secret=SECRET))
+        try:
+            body = json.dumps(check_run_payload())
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", server.server_address[1], timeout=10)
+            conn.request(
+                "POST", "/webhook?delivery=abc", body,
+                {"X-GitHub-Event": "check_run",
+                 "Content-Type": "application/json",
+                 "X-Hub-Signature-256": sign(body)})
+            response = conn.getresponse()
+            response.read()
+            conn.close()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(st.count_incidents(), 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_m29_padded_secret_is_stripped_at_load(self):
+        # Round-5 minor: a secret pasted with a trailing
+        # newline loaded fine and then failed every HMAC
+        # comparison - every delivery 401ed and (until this
+        # round) nothing logged why. The secret is stripped
+        # at load, both branches.
+        with mock.patch.dict(
+                os.environ,
+                {"GATE_SIGNAL_WEBHOOK_SECRET": SECRET + "\n"}):
+            self.assertEqual(receiver.webhook_secret(), SECRET)
+        config = self.scratch / "config.json"
+        config.write_text(json.dumps(
+            {"webhook_secret": "  " + SECRET + "\n"}),
+            encoding="utf-8")
+        with mock.patch.dict(os.environ,
+                             {"GATE_SIGNAL_WEBHOOK_SECRET": ""}):
+            self.assertEqual(
+                receiver.webhook_secret(str(config)), SECRET)
+
+    def test_m38_missing_run_attempt_defaults_to_1(self):
+        # Round-5 minor: a workflow_run payload without
+        # run_attempt produced attempt=None, which
+        # validate_event then dropped as malformed - a real
+        # red lost. Both converters default it to 1 now.
+        payload = {
+            "repository": {"id": REPO_ID, "full_name": REPO},
+            "workflow_run": {
+                "id": 777, "name": "arch-guard", "head_sha": SHA,
+                "check_suite_id": 778, "status": "completed",
+                "conclusion": "failure", "created_at": T0,
+                "updated_at": T0,
+                "html_url": "https://example.invalid/run",
+                "pull_requests": [{"number": 1372}]}}
+        events, problem = receiver.payload_to_events(
+            "workflow_run", payload)
+        self.assertIsNone(problem)
+        self.assertEqual(events[0]["attempt"], 1)
+        event = poller.workflow_run_event(
+            {"id": REPO_ID, "full_name": REPO}, 1372,
+            {"head_sha": SHA, "name": "arch-guard",
+             "check_suite_id": 778, "id": 777,
+             "status": "completed", "conclusion": "failure",
+             "updated_at": T0})
+        self.assertEqual(event["attempt"], 1)
+
     def test_m8_nonstring_webhook_secret_fails_closed(self):
         # Round-3 M8: {"webhook_secret": 123} used to pass
         # webhook_secret() unchecked; signature_ok then raised
@@ -1825,6 +1997,49 @@ class GateSignalTest(unittest.TestCase):
         os.utime(reg_file, (fixed, fixed))
         self.assertEqual(source.lookup(REPO_ID, 1372),
                          ("marin", "marin-main"))
+
+    def test_m35_json_registration_source_thread_safe(self):
+        # Round-5 minor: one JsonFileRegistrationSource is
+        # shared between the receiver's request threads and
+        # the poller, and _load mutated the map unlocked - a
+        # lookup could observe a half-replaced map. Lookups
+        # serialize on a lock now: under concurrent rewrites
+        # every lookup returns one of the two whole pairs and
+        # nothing raises.
+        reg_file = self.scratch / "registration.json"
+        pair_a = {"author": "momo", "target_chat": "momo-main"}
+        pair_b = {"author": "marin", "target_chat": "marin-main"}
+
+        def write(pair):
+            reg_file.write_text(json.dumps(
+                {"%d:1372" % REPO_ID: pair}), encoding="utf-8")
+
+        write(pair_a)
+        source = registration_mod.JsonFileRegistrationSource(
+            reg_file)
+        errors = []
+        results = []
+
+        def worker():
+            try:
+                for _ in range(50):
+                    results.append(source.lookup(REPO_ID, 1372))
+            except Exception as exc:  # collected, asserted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker)
+                   for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for i in range(30):
+            write(pair_b if i % 2 else pair_a)
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        allowed = {("momo", "momo-main"), ("marin", "marin-main"),
+                   (None, None)}  # a mid-write read may fail loud
+        self.assertTrue(all(r in allowed for r in results),
+                        results[:5])
 
     def test_m26_registration_deep_nesting_fails_loud(self):
         # Round-5 minor: a deeply nested registration file

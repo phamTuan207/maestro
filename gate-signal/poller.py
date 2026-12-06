@@ -258,7 +258,10 @@ def workflow_run_event(repo, pr_number, wr):
         "sha": wr.get("head_sha"), "source": "suite",
         "check_name": wr.get("name"),
         "provider_id": wr.get("check_suite_id"), "run_id": wr.get("id"),
-        "attempt": wr.get("run_attempt"), "app_id": None,
+        # Round-5 minor: run_attempt defaults to 1, as in the
+        # receiver's converter - a missing attempt made the
+        # event malformed at ingest and dropped a real red.
+        "attempt": wr.get("run_attempt") or 1, "app_id": None,
         "conclusion": wr.get("conclusion"),
         "outcome": receiver._outcome_from_check(wr.get("status"),
                                                 wr.get("conclusion")),

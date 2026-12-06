@@ -141,6 +141,30 @@ on `<db>.lock`; the webhook receiver never ticks.
   deleted at cycle end. Pruning `outbox.jsonl` is the bridge's
   job, not the receiver's.
 
+## Accepted residuals (documented round 5)
+
+Two findings from the review rounds are carried as documented
+residuals, not code fixes:
+
+- Webhook HMAC replay (round-4 minor 15): the signature check
+  has no timestamp or nonce, so a captured, validly signed
+  delivery can be replayed and will verify. The accepted
+  mitigation is that ingest is idempotent end to end: a
+  replayed red dedupes to the existing incident (no second
+  obligation), a replayed green re-runs the same conditional
+  close, and ACKs are first-wins. A replay therefore cannot
+  create work, only re-confirm it. Closing the hole properly
+  needs a delivery-id/nonce store keyed on
+  `X-GitHub-Delivery`, which is bridge/deployment scope.
+- check_slug collisions (round-4 minor 17): two distinct
+  check names that slugify to the same gate-list entry (the
+  slug is lowercase alphanumerics and dashes, truncated to 48
+  chars) share one requiredness entry. The gate list is
+  operator-curated and tiny, so a collision is visible at
+  configuration time; requiredness fails toward treating the
+  check as required for both names, never toward ignoring a
+  red.
+
 ## Tests
 
 ```

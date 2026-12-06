@@ -29,6 +29,8 @@ import json
 import logging
 import os
 import sys
+import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import registration as registration_mod
@@ -53,7 +55,12 @@ def webhook_secret(config_path=None):
     secret is configured; the handler then fails closed."""
     secret = os.environ.get("GATE_SIGNAL_WEBHOOK_SECRET")
     if secret and secret.strip():
-        return secret
+        # Round-5 minor: the secret was returned UNstripped -
+        # a value pasted with a trailing newline loaded fine
+        # and then failed every HMAC comparison (GitHub signs
+        # with the unpadded secret). Strip at load, both
+        # branches.
+        return secret.strip()
     if secret:
         # Round-4 minor: a whitespace-only env secret passed the
         # truthiness check here while the file branch rejected
@@ -83,7 +90,7 @@ def webhook_secret(config_path=None):
                 log.error("webhook secret in %s is not a non-empty"
                           " string; failing closed", path)
                 return None
-            return value or None
+            return value.strip() if value else None
         except (OSError, ValueError):
             log.error("cannot read webhook config file %s", path)
     return None
@@ -191,6 +198,11 @@ def validate_event(event):
     if app_id is not None and (isinstance(app_id, bool)
                                or not isinstance(app_id, int)):
         return "non-integer field: app_id"
+    if app_id is not None and not 0 <= app_id <= 2 ** 63 - 1:
+        # Round-5 M-H: the range check the id fields above get
+        # was missing here - a negative app_id, or one beyond
+        # SQLite's int64, stored silently or raised at insert.
+        return "out-of-range field: app_id"
     for field in ("url", "conclusion", "repo"):
         value = event.get(field)
         if value is not None and not isinstance(value, str):
@@ -319,7 +331,12 @@ def payload_to_events(event_type, payload, pr_resolver=None):
             "sha": wr.get("head_sha"), "source": "suite",
             "check_name": wr.get("name"),
             "provider_id": wr.get("check_suite_id"),
-            "run_id": wr.get("id"), "attempt": wr.get("run_attempt"),
+            # Round-5 minor: run_attempt defaults to 1 when the
+            # payload omits it - a missing attempt made the
+            # whole event malformed at validate_event, dropping
+            # a real red. (GitHub numbers attempts from 1.)
+            "run_id": wr.get("id"),
+            "attempt": wr.get("run_attempt") or 1,
             "app_id": None, "conclusion": wr.get("conclusion"),
             "outcome": _outcome_from_check(wr.get("status"),
                                            wr.get("conclusion")),
@@ -416,7 +433,11 @@ def make_handler(store, required_checks=None, registration=None,
                  pr_resolver=None, secret=None):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            if self.path not in ("/webhook", "/"):
+            # Round-5 minor: the path compares urlsplit's path
+            # component - the old exact match 404ed a delivery
+            # to /webhook?query (some senders append one).
+            if urllib.parse.urlsplit(self.path).path \
+                    not in ("/webhook", "/"):
                 self._reply(404, {"status": "not found"})
                 return
             # Fix M16 (minor): a missing, negative or oversized
@@ -449,10 +470,24 @@ def make_handler(store, required_checks=None, registration=None,
                 # either way, and an incomplete drain just closes
                 # the connection.
                 try:
-                    self.connection.settimeout(DRAIN_TIMEOUT_SECONDS)
+                    # Round-5 M-F: the timeout is a TOTAL drain
+                    # deadline, not a per-read one - a client
+                    # dribbling one byte per interval under the
+                    # old per-read timeout pinned the handler
+                    # thread forever. Each read gets only the
+                    # time left to the deadline, and reads use
+                    # read1: a buffered read(n) would wait for
+                    # all n bytes internally and never come back
+                    # to re-check the deadline.
+                    deadline = time.monotonic() \
+                        + DRAIN_TIMEOUT_SECONDS
                     remaining = min(length, MAX_BODY)
                     while remaining > 0:
-                        chunk = self.rfile.read(
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            break
+                        self.connection.settimeout(left)
+                        chunk = self.rfile.read1(
                             min(65536, remaining))
                         if not chunk:
                             break
@@ -464,7 +499,32 @@ def make_handler(store, required_checks=None, registration=None,
                 self._reply(413, {"status": "malformed",
                                   "reason": "body too large"})
                 return
-            body = self.rfile.read(length) if length else b""
+            # Round-5 M-F: the normal-path body read had NO
+            # timeout at all - a client that declares a length
+            # and then stalls (or dribbles) pinned the thread
+            # the same way. It is read under the same total
+            # deadline, in read1 chunks; a body that does not
+            # complete in time drops the connection.
+            body = b""
+            if length:
+                deadline = time.monotonic() \
+                    + DRAIN_TIMEOUT_SECONDS
+                parts = []
+                remaining = length
+                while remaining > 0:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError(
+                            "webhook body read exceeded the"
+                            " %ss bound" % DRAIN_TIMEOUT_SECONDS)
+                    self.connection.settimeout(left)
+                    chunk = self.rfile.read1(
+                        min(65536, remaining))
+                    if not chunk:
+                        break
+                    parts.append(chunk)
+                    remaining -= len(chunk)
+                body = b"".join(parts)
             # Fix B5: authenticate before any parsing or ingest. No
             # secret configured means fail closed: refuse every
             # delivery (the poller lane still works). Unsigned or
@@ -475,6 +535,13 @@ def make_handler(store, required_checks=None, registration=None,
                 return
             if not signature_ok(secret, body,
                                 self.headers.get("X-Hub-Signature-256")):
+                # Round-5 minor: 401s were never logged - a
+                # systematically wrong secret (e.g. the padded
+                # one fixed above) was invisible except as
+                # missing incidents.
+                log.warning("webhook signature rejected for %s"
+                            " from %s", self.path,
+                            self.client_address)
                 self._reply(401, {"status": "bad signature"})
                 return
             try:
@@ -559,7 +626,16 @@ def main():
     _db_dir = os.path.dirname(args.db)
     if _db_dir:
         os.makedirs(_db_dir, exist_ok=True)
-    store = store_mod.Store(args.db)
+    try:
+        store = store_mod.Store(args.db)
+    except Exception:
+        # Round-5 minor: Store() sat outside any guard in all
+        # three mains - a corrupt DB killed the receiver with
+        # a traceback before it could serve anything.
+        log.exception("cannot open the store at %s", args.db)
+        print("ERROR: cannot open the store at %s" % args.db,
+              file=sys.stderr)
+        raise SystemExit(2)
     registration = registration_mod.default_registration()
     if isinstance(registration, registration_mod.NullRegistrationSource):
         print("WARNING: no registration source configured (env"
