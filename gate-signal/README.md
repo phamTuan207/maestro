@@ -169,6 +169,10 @@ receiver never ticks.
   because in this window the stamp is written by the retry
   tick, wall-clock after a genuine ACK that answered the
   original send - an ACK predating BOTH is still rejected.
+  An ACK whose only missing gate half is the receipt also
+  pends across passes under the same discipline (round-9
+  RT9-2): the within-pass deferral alone lost it when the
+  receipt landed in a later pass.
 - A status green closes only its own provider's incidents
   (fix RB4); the bridge outbox is consumed entry-by-entry under a
   byte cursor, so one malformed line can no longer brick the

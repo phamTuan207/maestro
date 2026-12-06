@@ -664,6 +664,14 @@ def consume_bridge_outbox(store, path, registration=None):
     held pending (Store.add_pending_ack) instead of counted
     final, and re-judged at the end of every pass after the
     pending receipts - see _rejudge_pending_acks.
+
+    Round-9 RT9-2: the same hold now covers a re-judged ACK
+    whose only missing gate half is the receipt - the N3
+    deferral is pass-scoped, so a receipt landing in a later
+    pass used to come too late for an ACK already counted
+    final in its own pass. It pends under the same bounded
+    pending_acks discipline and resolves exactly once when
+    the receipt attests.
     """
     result = {"acks": 0, "receipts": 0, "acks_rejected": 0}
     path = Path(path)
@@ -766,6 +774,34 @@ def consume_bridge_outbox(store, path, registration=None):
         if allow_defer and applied == "ack_rejected" \
                 and reason == "no bridge receipt on file":
             deferred_acks.append((entry, line_start))
+            return True
+        if not allow_defer and applied == "ack_rejected" \
+                and reason == "no bridge receipt on file":
+            # Round-9 RT9-2: this judgement is a RE-judge (the
+            # end-of-pass deferred re-judge, or the tail entry)
+            # and the receipt STILL has not landed - e.g. it
+            # reaches the outbox in a LATER pass (bridge write
+            # latency across a pass boundary). The N3 deferral
+            # is pass-scoped and the RT8-1 pend triggered only
+            # on the not-after reason, so this rejection was
+            # counted final here and the line consumed; when
+            # the receipt landed in the next pass the genuine
+            # ACK was gone for good. _ack_not_yet_final already
+            # classifies the no-receipt reason as not-yet-final
+            # for rows already pending; a first judgement now
+            # gets the same discipline - hold it PENDING
+            # (Store.add_pending_ack), re-judged on later
+            # passes by _rejudge_pending_acks, resolving
+            # exactly once when the receipt attests and
+            # expiring uncounted at the bound or ladder
+            # completion.
+            store.add_pending_ack(
+                entry.get("incident_id"),
+                json.dumps(entry, sort_keys=True))
+            log.warning("bridge outbox: ack for %s still has"
+                        " no bridge receipt at the re-judge;"
+                        " holding it pending for a later pass",
+                        entry.get("incident_id"))
             return True
         if applied == "ack":
             result["acks"] += 1

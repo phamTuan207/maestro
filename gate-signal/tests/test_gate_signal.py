@@ -1271,6 +1271,55 @@ class GateSignalTest(unittest.TestCase):
                                   "acks_rejected": 0})
         self.assertEqual(st.get_incident(iid)["status"], "acked")
 
+    def test_rt92_ack_no_receipt_pends_across_passes(self):
+        # Round-9 RT9-2 (MAJOR per redteam, MINOR per Seat 2):
+        # the N3 deferral is pass-scoped. An ACK judged in a
+        # pass where sent_at exists but its receipt has not
+        # been consumed yet (it lands in a LATER pass - bridge
+        # write latency across a pass boundary) was counted
+        # final in its own pass and the line consumed; when
+        # the receipt arrived, the genuine ACK was gone.
+        # _ack_not_yet_final already classified the no-receipt
+        # reason as not-yet-final, but only rows already in
+        # pending_acks benefited. A first judgement now pends
+        # on that reason too, under the same bounded
+        # discipline, and resolves exactly once when the
+        # receipt attests - no second ACK from the author.
+        st = self.make_store()
+        inc, _ = self.make_sent_incident(st)
+        iid = inc["id"]
+        outbox = self.scratch / "bridge-outbox.jsonl"
+        outbox.write_text(json.dumps(
+            {"type": "ack", "incident_id": iid,
+             "text": "ACK " + iid, "chat_id": "momo-main",
+             "sender_id": "momo", "sender_verified": True,
+             "msg_ts": ts(42)}) + "\n", encoding="utf-8")
+        # Pass 1: the ACK defers, re-judges, still finds no
+        # receipt - and PENDS instead of counting a rejection.
+        first = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(first, {"acks": 0, "receipts": 0,
+                                 "acks_rejected": 0})
+        self.assertEqual(len(st.list_pending_acks()), 1)
+        self.assertEqual(st.get_incident(iid)["status"], "open")
+        # Pass 2: the receipt line lands (appended after the
+        # consumed ACK line). It attests against the delivery
+        # row, then the pending ACK is re-judged and accepted.
+        with open(outbox, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(
+                {"type": "receipt", "incident_id": iid,
+                 "at": ts(10)}) + "\n")
+        second = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(second["receipts"], 1)
+        self.assertEqual(second["acks"], 1)
+        self.assertEqual(second["acks_rejected"], 0)
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
+        self.assertEqual(st.list_pending_acks(), [])
+        # Pass 3: nothing is re-judged or double-counted.
+        third = engine_mod.consume_bridge_outbox(st, outbox)
+        self.assertEqual(third, {"acks": 0, "receipts": 0,
+                                 "acks_rejected": 0})
+        self.assertEqual(st.get_incident(iid)["status"], "acked")
+
     def test_s2r71_deferred_ack_survives_early_stop(self):
         # Round-7 S2-R7-1 (MAJOR), variant (a): ACK (deferred,
         # no receipt yet) / receipt / a second incident's ACK
@@ -1328,14 +1377,24 @@ class GateSignalTest(unittest.TestCase):
                                  "acks_rejected": 0})
         self.assertEqual(st.get_incident(iid)["status"], "open")
         self.assertTrue(st.delivery_exists(iid, "receipt"))
-        # Pass 2: the deferred ACK is re-read and accepted; the
-        # second incident's ACK (never receipted) is rejected
-        # and counted exactly once. (The re-read receipt line's
-        # summary counting is R7-m3's pin, not this one's.)
+        # Pass 2: the deferred ACK is re-read and accepted.
+        # Round-9 RT9-2 expectation change (named): the second
+        # incident's ACK (never receipted) used to be rejected
+        # and counted exactly once here; a re-judged no-receipt
+        # ACK now PENDS across passes instead (it resolves if
+        # its receipt ever lands, else expires uncounted), so
+        # pass 2 counts no rejection and the ACK sits in
+        # pending_acks. This test's subject - the deferred ACK
+        # surviving the early stop - is unchanged. (The re-read
+        # receipt line's summary counting is R7-m3's pin, not
+        # this one's.)
         second_result = engine_mod.consume_bridge_outbox(
             st, outbox)
         self.assertEqual(second_result["acks"], 1)
-        self.assertEqual(second_result["acks_rejected"], 1)
+        self.assertEqual(second_result["acks_rejected"], 0)
+        pending = st.list_pending_acks()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["incident_id"], iid2)
         self.assertEqual(st.get_incident(iid)["status"], "acked")
 
     def test_s2r71_deferred_ack_survives_tail_transient(self):
