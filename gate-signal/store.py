@@ -8,6 +8,7 @@ rule and durable escalation state from the G1.1 agreement draft
 
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 
 TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -179,9 +180,22 @@ class Store:
         # switching a fresh database to WAL needs an exclusive
         # lock, and with the timeout set afterwards, concurrent
         # first-open of a fresh DB failed with "database is
-        # locked" about a third of the time.
+        # locked" about a third of the time. The reorder alone
+        # did not hold on the laptop's SQLite (the journal-mode
+        # switch does not reliably wait on busy_timeout while
+        # another connection is mid-init), so the switch itself
+        # retries briefly; once any opener lands WAL the rest
+        # read it back as a no-op.
         self.conn.execute("PRAGMA busy_timeout=5000")
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                self.conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
         self.conn.executescript(SCHEMA)
         self.conn.commit()
         self._migrate_attempt_unique()
