@@ -21,14 +21,28 @@ are not counted. Sliding 60-minute window over charged requests:
 at 900 the relay hard-stops new work; when the count plus the
 projected batch cost would pass 800 the cycle is restricted; the
 projection is re-checked before every PR batch and enforced
-mid-cycle. In stop mode the cycle degrades to open-red-only
-checking, never to total blindness. Note (round-2 minor N2): the
-projection is per PR batch, so the final batch of a cycle can
-overshoot the 800 projection by one batch; the 900 hard stop is
-never overshot, because it is re-checked before every request. The hard stop also fires when
-the last seen X-RateLimit-Remaining drops below the fleet floor
-(5000 total minus the 4500 fleet envelope). Per-cycle request and
-charged counts are persisted in the cursor.
+mid-cycle.
+
+What the 900 cap promises (fix M13, round 3, per ruling
+2026-12-06 - the round-2 text claimed the hard stop "is never
+overshot, because it is re-checked before every request", which
+was false: it was checked per cycle and per PR, never per
+request, and cycles ended at 901-904): 900 is a work-ADMISSION
+cap, not an absolute ceiling on the charged count. Admission is
+checked at cycle start, before every PR batch, and before every
+list request (pulls pages, the closed walk, the protection
+fetch, per-PR list pages). Work already admitted can carry the
+count past 900 by a bounded amount: one in-flight PR batch (at
+most BATCH_PROJECTION charged requests, including the
+protection fetch and the single status fetch) plus, in stop
+mode, the open-red-only re-checks (fix M3: an already-open red
+is always re-checked, at most BATCH_PROJECTION per open PR per
+cycle). New work stops the moment the count reaches 900. In
+stop mode the cycle degrades to open-red-only checking, never
+to total blindness. The hard stop also fires when the last seen
+X-RateLimit-Remaining drops below the fleet floor (5000 total
+minus the 4500 fleet envelope). Per-cycle request and charged
+counts are persisted in the cursor.
 
 Single-writer discipline: main() takes an flock on <db>.lock, and
 the store runs WAL with a busy timeout. After each cycle the driver
@@ -66,9 +80,22 @@ HARD_CAP = 900
 SOFT_CAP = 800
 WINDOW_SECONDS = 3600
 GLOBAL_REMAINING_FLOOR = 500
-BATCH_PROJECTION = 3
+# One PR batch: check-runs + workflow runs + combined status +
+# the branch-protection fetch (fix M13: the protection fetch used
+# to be missing from the projection, so a batch cost 4 against a
+# projection of 3).
+BATCH_PROJECTION = 4
 MAX_CYCLE_SECONDS = 600
 REMAINING_TTL_SECONDS = 600
+
+
+def _cap_reached(store, now):
+    """True when the charged count in the sliding window has
+    reached the hard cap (fix M13 admission gate)."""
+    moment = now or store_mod.now_ts()
+    since = store_mod.fmt_ts(store_mod.parse_ts(moment)
+                             - timedelta(seconds=WINDOW_SECONDS))
+    return store.count_requests_since(since) >= HARD_CAP
 
 
 def budget_state(store, now, projected=0):
@@ -234,7 +261,8 @@ def status_event(repo, pr_number, sha, status):
 REQUIRED_TTL_SECONDS = 300
 
 
-def required_contexts(store, client, repo, base, now):
+def required_contexts(store, client, repo, base, now,
+                      cap_exempt=False):
     """Required status check contexts for the PR's base branch.
 
     Fix M10: reads both the legacy `contexts` list and the `checks`
@@ -261,6 +289,11 @@ def required_contexts(store, client, repo, base, now):
                 return cached
         except (ValueError, KeyError, TypeError):
             cached = None
+    if not cap_exempt and _cap_reached(store, now):
+        # Fix M13: the protection fetch is a charged request and
+        # is inside BATCH_PROJECTION; at the cap, degrade to the
+        # (possibly stale) cache instead of spending past it.
+        return cached
     status, data, _, _ = client.get(
         "%s/repos/%s/branches/%s/protection/required_status_checks"
         % (API, repo["full_name"], base))
@@ -275,13 +308,15 @@ def required_contexts(store, client, repo, base, now):
     return contexts
 
 
-def required_checks_for(store, client, repo, base, now):
+def required_checks_for(store, client, repo, base, now,
+                        cap_exempt=False):
     """The one requiredness source shared by both lanes (fix M10):
     branch-protection contexts union the local gate list. When
     protection cannot be determined, the gate list alone decides;
     with neither, requiredness is undetermined (None)."""
     gate = receiver.gate_list_from_env()
-    contexts = required_contexts(store, client, repo, base, now)
+    contexts = required_contexts(store, client, repo, base, now,
+                                 cap_exempt=cap_exempt)
     if contexts is None:
         return gate if gate else None
     return contexts | gate
@@ -296,13 +331,20 @@ def _next_link(headers):
     return None
 
 
-def _fetch_pages(store, client, url, list_key=None, use_etag=True):
+def _fetch_pages(store, client, url, list_key=None, use_etag=True,
+                 cap_exempt=False, now=None):
     """Fetch a (possibly paginated) list endpoint.
 
     Returns (ok, items, etags). items is None when the first page
     answers 304 (unchanged). etags maps page URL to its new ETag and
     is NOT persisted here — the caller persists after ingest commits
     (fix B7). ok is False on any failed page (fix B6).
+
+    Fix M13 (round 3): every page fetch passes the admission gate
+    - at the hard cap the fetch stops (ok=False) instead of
+    spending past it, unless cap_exempt (stop-mode open-red
+    re-checks, fix M3, whose bound is documented in the module
+    docstring).
     """
     items = []
     etags = {}
@@ -310,6 +352,10 @@ def _fetch_pages(store, client, url, list_key=None, use_etag=True):
     first = True
     pages = 0
     while current:
+        if not cap_exempt and _cap_reached(store, now):
+            log.warning("budget hard cap reached; list fetch"
+                        " stopped at %s", current)
+            return False, None, {}
         etag_in = None
         if first and use_etag:
             # Residual m2 (round 2): a page-1 304 must not hide
@@ -461,7 +507,8 @@ def _fetch_closed_pages(store, client, url, last_poll):
     return True, items
 
 
-def _fetch_pr_events(store, client, repo, pr):
+def _fetch_pr_events(store, client, repo, pr, cap_exempt=False,
+                     now=None):
     """Conditionally fetch check-runs, workflow runs and the combined
     status for one PR (fix M2). Returns (ok, events, pending_etags);
     ok is False when any observation failed (fix B6)."""
@@ -473,7 +520,8 @@ def _fetch_pr_events(store, client, repo, pr):
     pending = {}
     good, crs, etags = _fetch_pages(
         store, client, "%s/repos/%s/commits/%s/check-runs?per_page=100"
-        % (API, full, sha), "check_runs")
+        % (API, full, sha), "check_runs",
+        cap_exempt=cap_exempt, now=now)
     pending.update(etags)
     if not good:
         ok = False
@@ -481,7 +529,8 @@ def _fetch_pr_events(store, client, repo, pr):
         events += [check_run_event(repo, number, cr) for cr in crs]
     good, wrs, etags = _fetch_pages(
         store, client, "%s/repos/%s/actions/runs?head_sha=%s&per_page=100"
-        % (API, full, sha), "workflow_runs")
+        % (API, full, sha), "workflow_runs",
+        cap_exempt=cap_exempt, now=now)
     pending.update(etags)
     if not good:
         ok = False
@@ -516,10 +565,13 @@ def _process_pr(store, client, repo, repo_view, pr, now,
         return  # stop degrades to open-red-only (fix M3)
     if state == "restricted" and not changed and not has_open:
         return
+    # Fix M13: an already-open red is re-checked even at the cap
+    # (fix M3); everything else passes the admission gate.
     required = required_checks_for(store, client, repo_view,
-                                   pr["base"], now)
+                                   pr["base"], now,
+                                   cap_exempt=has_open)
     good, events, pending = _fetch_pr_events(
-        store, client, repo_view, pr)
+        store, client, repo_view, pr, cap_exempt=has_open, now=now)
     # Oldest first, so a green cannot be forgotten before its
     # red inside one cycle (minor fix).
     events.sort(key=lambda e: e.get("red_at") or "")
@@ -573,7 +625,7 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
         else:
             ok, prs, pulls_etags = _fetch_pages_safe(
                 store, client, "%s/repos/%s/pulls?state=open&per_page=100"
-                % (API, full))
+                % (API, full), now=now)
             if ok and prs is not None:
                 views = _pr_views(prs)
                 store.set_cursor("prs:%s" % repo["id"], json.dumps(views))
@@ -589,7 +641,7 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
                     ok2, prs2, etags2 = _fetch_pages_safe(
                         store, client,
                         "%s/repos/%s/pulls?state=open&per_page=100"
-                        % (API, full), use_etag=False)
+                        % (API, full), use_etag=False, now=now)
                     if ok2 and prs2 is not None:
                         views = _pr_views(prs2)
                         store.set_cursor("prs:%s" % repo["id"],
@@ -605,13 +657,20 @@ def poll_cycle(store, client, repos, now, registration=None, clock=None):
             # only when it carries an open incident.
             closed_url = ("%s/repos/%s/pulls?state=closed&sort=updated"
                           "&direction=desc&per_page=100" % (API, full))
-            try:
-                ok_c, closed = _fetch_closed_pages(
-                    store, client, closed_url, last_poll)
-            except Exception:
-                log.exception("closed-PR walk failed for %s;"
-                              " skipping it this cycle", full)
+            if _cap_reached(store, now):
+                # Fix M13: the closed walk is charged work; at the
+                # cap it is skipped, not spent past the cap.
+                log.warning("budget hard cap reached; closed-PR"
+                            " walk skipped for %s", full)
                 ok_c, closed = False, None
+            else:
+                try:
+                    ok_c, closed = _fetch_closed_pages(
+                        store, client, closed_url, last_poll)
+                except Exception:
+                    log.exception("closed-PR walk failed for %s;"
+                                  " skipping it this cycle", full)
+                    ok_c, closed = False, None
             if ok_c and closed:
                 open_numbers = {view["number"] for view in views}
                 for view in _pr_views(closed):

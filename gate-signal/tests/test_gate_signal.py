@@ -1438,6 +1438,45 @@ class GateSignalTest(unittest.TestCase):
         self.assertEqual(st.get_cursor("pr_sha:%s:1372" % REPO_ID), SHA)
         self.assertEqual(st.get_cursor("pr_sha:%s:2002" % REPO_ID), SHA)
 
+    def test_m13_cap_admission_bound(self):
+        # Round-3 M13 + ruling (3): 900 is a work-ADMISSION cap,
+        # and the module docstring now says exactly that (the
+        # round-2 "never overshot" claim was false: cycles ended
+        # at 901-904). Admission is checked before every list
+        # request; admitted work may finish past the cap by at
+        # most one batch (BATCH_PROJECTION).
+        # (a) No open incidents: from 899 charged, the pulls fetch
+        # is admitted (899 -> 900) and everything after - the
+        # closed walk, per-PR work - is refused. Total lands
+        # exactly on the cap.
+        repos = [{"id": REPO_ID, "full_name": REPO}]
+        st = self.make_store("cap-a.db")
+        self.fill_rate_log(st, 899)
+        client = ChargingFakeClient(repo_routes([pr_obj(1372)]), st)
+        summary = poller.poll_cycle(st, client, repos, T0,
+                                    REGISTRATION)
+        self.assertEqual(st.count_requests_total(), 900)
+        self.assertEqual(summary["budget"], "stop")
+        self.assertIsNone(st.get_cursor("pr_sha:%s:1372" % REPO_ID))
+        # (b) An already-open red is re-checked even at the cap
+        # (fix M3): from 897, the exempt batch completes - pulls,
+        # closed walk, protection, check-runs, runs, status - and
+        # the total overshoots by less than one batch projection.
+        st = self.make_store("cap-b.db")
+        created = receiver.ingest(st, make_event(), REQUIRED,
+                                  REGISTRATION, now=T0)
+        self.assertEqual(created["status"], "created")
+        self.fill_rate_log(st, 897)
+        cr = check_run_payload()["check_run"]
+        client = ChargingFakeClient(
+            repo_routes([pr_obj(1372)], crs=[cr]), st)
+        poller.poll_cycle(st, client, repos, T0, REGISTRATION)
+        total = st.count_requests_total()
+        self.assertEqual(total, 903)
+        self.assertLessEqual(total, 900 + poller.BATCH_PROJECTION)
+        self.assertEqual(st.get_cursor("pr_sha:%s:1372" % REPO_ID),
+                         SHA)
+
     def test_mh_closed_walk_bounded(self):
         # Round-3 M-H (coordinator ruling): REPLACES the round-2
         # test, which routed on the exact "&since=" URL - GitHub's
