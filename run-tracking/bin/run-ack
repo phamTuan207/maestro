@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""run-ack: record the receiver's ack for a run, with its
+strength label. Prints the ack receipt as JSON."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from run_tracking.ledger import Ledger  # noqa: E402
+from run_tracking.reader import ack  # noqa: E402
+from run_tracking.registry import RunRegistry  # noqa: E402
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="run-ack")
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--ledger", required=True)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--acker", required=True)
+    parser.add_argument("--channel", choices=["bound", "asserted"],
+                        default="bound")
+    args = parser.parse_args()
+    registry = RunRegistry(args.root)
+    request = registry.read_request(args.run_id)
+    if request is None:
+        print(f"unknown run {args.run_id}", file=sys.stderr)
+        return 1
+    ledger = Ledger(args.ledger)
+    roster = {"owner": request.get("owner")}
+    receipt = ack(
+        ledger, args.run_id, args.acker, roster=roster,
+        channel=args.channel, named_party=True,
+    )
+    print(json.dumps(receipt, indent=1, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

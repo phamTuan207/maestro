@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""run-shim: the pinned blocked shim (design H4).
+
+Spawned by the supervisor with exactly this argv shape:
+    run-shim --run-id <id> --release-fd <n> -- <command...>
+
+The shim holds ONLY the pipe's read end (the write end is never
+passed to it). It blocks reading one byte:
+- b"R"  -> the supervisor released it: exec the command (same pid,
+  same start ticks, so the process tuple captured pre-exec stays
+  valid across the exec).
+- EOF   -> the supervisor died or aborted: exit 75 WITHOUT ever
+  exec'ing. A supervisor-less shim is provably pre-exec.
+Any other byte is a protocol error: exit 76, no exec.
+"""
+
+import os
+import sys
+
+EXIT_NO_RELEASE = 75
+EXIT_PROTOCOL = 76
+
+
+def main(argv):
+    if len(argv) < 7 or argv[1] != "--run-id" or argv[3] != "--release-fd" \
+            or argv[5] != "--":
+        return EXIT_PROTOCOL
+    release_fd = int(argv[4])
+    command = argv[6:]
+    if not command:
+        return EXIT_PROTOCOL
+    try:
+        data = os.read(release_fd, 1)
+    except OSError:
+        return EXIT_NO_RELEASE
+    if data == b"R":
+        os.execvp(command[0], command)
+        return EXIT_PROTOCOL  # exec failed
+    if data == b"":
+        return EXIT_NO_RELEASE
+    return EXIT_PROTOCOL
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
