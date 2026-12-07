@@ -67,8 +67,18 @@ def find_shims(run_id: str, shim_path: str) -> list[dict]:
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
         parts = [p.decode(errors="replace") for p in raw.split(b"\0") if p]
-        if len(parts) >= 3 and parts[1] == "--run-id" and parts[2] == run_id \
-                and parts[0].endswith("run-shim"):
+        # The shim is a shebang script: the kernel execs the
+        # interpreter, so the run-shim element sits after the
+        # interpreter elements in cmdline (e.g. ['python3',
+        # '/abs/bin/run-shim', '--run-id', ...]), not at index 0.
+        # Locate it wherever it sits, then require the next two
+        # elements to be '--run-id' and this run id.
+        is_shim = any(
+            (part == shim_path or part.endswith("/run-shim"))
+            and parts[i + 1:i + 3] == ["--run-id", run_id]
+            for i, part in enumerate(parts)
+        )
+        if is_shim:
             tup = proc_tuple(int(entry.name))
             if tup is not None:
                 found.append(

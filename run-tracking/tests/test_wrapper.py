@@ -272,5 +272,105 @@ os._exit(0)
             os.kill(child_pid, signal.SIGKILL)
 
 
+class ShimScanTest(unittest.TestCase):
+    """H4 positive tests for resolver.find_shims / classify: the
+    existing fork-window test only asserts an EMPTY scan after
+    the shim dies, which passes vacuously if the matcher never
+    matches anything. These spawn a real blocked shim (the
+    supervisor's own spawn shape) and assert the scan FINDS it.
+    The shim is a shebang script, so its /proc cmdline carries
+    the interpreter elements before the run-shim element."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _blocked_shim(self, run_id):
+        read_fd, write_fd = os.pipe()
+        proc = subprocess.Popen(
+            [SHIM_PATH, "--run-id", run_id, "--release-fd", str(read_fd),
+             "--", "true"],
+            pass_fds=(read_fd,), start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        os.close(read_fd)
+        return proc, write_fd
+
+    def _find_settled(self, run_id):
+        # A just-exec'd process's /proc cmdline is briefly empty
+        # during the exec transition (~1 in 10 spawns), so a scan
+        # issued in the first milliseconds can miss a live shim.
+        # Poll until the process settles, as any later reader
+        # would observe it.
+        deadline = time.time() + 5
+        found = resolver.find_shims(run_id, SHIM_PATH)
+        while not found and time.time() < deadline:
+            time.sleep(0.05)
+            found = resolver.find_shims(run_id, SHIM_PATH)
+        return found
+
+    def test_find_shims_matches_live_blocked_shim(self):
+        proc, write_fd = self._blocked_shim("scanrun1")
+        try:
+            found = self._find_settled("scanrun1")
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["pid"], proc.pid)
+            self.assertEqual(resolver.find_shims("other-run", SHIM_PATH), [])
+        finally:
+            os.close(write_fd)  # EOF: the shim exits pre-exec (75)
+            self.assertEqual(proc.wait(timeout=5), 75)
+
+    def test_classify_start_unverifiable_window(self):
+        registry = RunRegistry(self.dir / "runs")
+        status, _ = registry.register("scanrun2", {"id": "scanrun2"})
+        self.assertEqual(status, "created")
+        proc, write_fd = self._blocked_shim("scanrun2")
+        try:
+            self.assertTrue(self._find_settled("scanrun2"))
+            view = resolver.classify(registry, "scanrun2", SHIM_PATH)
+            self.assertEqual(view["supervision"], "start_unverifiable_window")
+            self.assertEqual(view["shims"][0]["pid"], proc.pid)
+        finally:
+            os.close(write_fd)
+            self.assertEqual(proc.wait(timeout=5), 75)
+        # The window closes once the shim is gone.
+        view = resolver.classify(registry, "scanrun2", SHIM_PATH)
+        self.assertEqual(view["supervision"], "intent_only")
+
+    def test_find_shims_ignores_bare_token_decoy(self):
+        # Regression (adversarial review of the H4 fix): an
+        # unrelated process whose argv merely carries a bare
+        # 'run-shim' token plus '--run-id' + the exact run id as
+        # arguments to another program is NOT a surviving shim.
+        # The matcher requires the shim element in path form
+        # (== shim_path or ending '/run-shim'); a bare token
+        # must not match.
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(10)",
+             "run-shim", "--run-id", "scanrun3"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            # Wait until the decoy's argv is observable in /proc
+            # (it is briefly empty during the exec transition).
+            deadline = time.time() + 5
+            raw = b""
+            while time.time() < deadline:
+                raw = Path(f"/proc/{proc.pid}/cmdline").read_bytes()
+                if b"run-shim" in raw:
+                    break
+                time.sleep(0.05)
+            self.assertIn(b"run-shim", raw)
+            self.assertEqual(resolver.find_shims("scanrun3", SHIM_PATH), [])
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 if __name__ == "__main__":
     unittest.main()
