@@ -38,7 +38,9 @@ copy_one() {
 }
 
 for f in AGENTS.md WORKFLOW.md BOARD.md .pre-commit-config.yaml \
-         .github/workflows/orchestration.yml; do
+         .github/workflows/orchestration.yml \
+         tools/browser-open/browser-open.sh \
+         tools/browser-open/publication-check.sh; do
   copy_one "$f"
 done
 

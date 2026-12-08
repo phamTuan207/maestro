@@ -16,6 +16,9 @@ Impeccable 4.8.2 (engine 0.1.21), 8 official GSAP skills, `threeui`,
 `skills/frontend-design/SOURCE.md`), `frontend-judge`, `mobile-kit`.
 Pins and licences: `SOURCES.md`.
 
+Browser windows on a host follow `docs/browser-open.md`: check provider
+readiness before browser work, never fall back silently.
+
 Built for daily use. Acceptance test: vague brief -> 60% slop-free output ->
 user feedback. Host breadth matters, but where a trade-off appears, usability
 wins over a marginal host's compatibility.
